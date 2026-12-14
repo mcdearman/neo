@@ -1,0 +1,14 @@
+[package]
+name = "neo-bar"
+description = "NeoBar: the bar along the top of the Neo desktop on Linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+neo.workspace = true
+neo-desktop.workspace = true
+# The clock and the calendar.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# What passes between the bar and the compositor.
+serde_json = "1.0.151"

@@ -370,15 +370,13 @@ impl Agents {
         let main = column().spacing(12.0).width(Length::Fill).height(Length::Fill).push(text("Agents").role(TextRole::Heading)).push(bar).push(add).push(graph).push(scrollable(below));
         let page: Element<AgentMsg> = row().spacing(18.0).padding(22.0).width(Length::Fill).height(Length::Fill).push(kept).push(main).into();
         // The list of models hangs over everything, from the control that opened it.
-        match self.menu {
-            Some(at) => {
-                let current = self.chosen.and_then(|id| flow.node(id)).map_or("", |n| n.model.as_str());
-                let entry = |label: String, model: String| if model == current { MenuItem::new(label, AgentMsg::CloseMenu).icon(icons::CHECK) } else { MenuItem::new(label, AgentMsg::Model(model)) };
-                let mut items = vec![entry("Apollo's model".to_owned(), String::new())];
-                items.extend(models.iter().map(|m| entry(m.clone(), m.clone())));
-                stack().width(Length::Fill).height(Length::Fill).push(page).push(popup_menu(at, items, AgentMsg::CloseMenu)).into()
-            }
-            None => page,
-        }
+        let menu = self.menu.map(|at| {
+            let current = self.chosen.and_then(|id| flow.node(id)).map_or("", |n| n.model.as_str());
+            let entry = |label: String, model: String| if model == current { MenuItem::new(label, AgentMsg::CloseMenu).icon(icons::CHECK) } else { MenuItem::new(label, AgentMsg::Model(model)) };
+            let mut items = vec![entry("Apollo's model".to_owned(), String::new())];
+            items.extend(models.iter().map(|m| entry(m.clone(), m.clone())));
+            popup_menu(at, items, AgentMsg::CloseMenu).into()
+        });
+        neo_desktop::ui::over(page, menu)
     }
 }

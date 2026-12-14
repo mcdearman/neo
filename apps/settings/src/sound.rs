@@ -2,6 +2,7 @@
 //!
 //! macOS is asked through AppleScript's own `volume` words, which need
 //! no leave from the user. Linux is asked through PipeWire's `wpctl`.
+//! Windows is asked through its audio interfaces.
 
 use std::process::Stdio;
 
@@ -47,6 +48,9 @@ pub fn read() -> Option<Levels> {
         let input = run("wpctl", &["get-volume", "@DEFAULT_AUDIO_SOURCE@"]).and_then(|t| parse_wpctl(&t)).map(|(level, _)| level);
         return Some(Levels { output, muted, input });
     }
+    #[cfg(windows)]
+    return windows_system::read();
+    #[cfg(not(windows))]
     None
 }
 
@@ -68,6 +72,7 @@ pub struct Device {
 
 /// Reads the helper's lines: number, takes sound in, gives sound out,
 /// default for in, default for out, and name, with tabs between.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn parse_devices(text: &str) -> Vec<Device> {
     text.lines()
         .filter_map(|line| {
@@ -157,7 +162,213 @@ mod imp {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod imp {
+    pub use super::windows_system::{devices, set_default};
+}
+
+#[cfg(windows)]
+mod windows_system {
+    use super::*;
+    use windows::core::{GUID, HRESULT, PCWSTR};
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::{eCapture, eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ};
+    use windows_core::{interface, IUnknown, IUnknown_Vtbl};
+
+    /// What chooses the default device. Windows does not publish it; its own
+    /// settings use it, as do the programs that switch between devices, and
+    /// it has been the same since Windows 7. Only the one call is made; the
+    /// others hold its place.
+    #[interface("f8679f50-850a-41cf-9c72-430f290290c8")]
+    unsafe trait IPolicyConfig: IUnknown {
+        fn get_mix_format(&self) -> HRESULT;
+        fn get_device_format(&self) -> HRESULT;
+        fn reset_device_format(&self) -> HRESULT;
+        fn set_device_format(&self) -> HRESULT;
+        fn get_processing_period(&self) -> HRESULT;
+        fn set_processing_period(&self) -> HRESULT;
+        fn get_share_mode(&self) -> HRESULT;
+        fn set_share_mode(&self) -> HRESULT;
+        fn get_property_value(&self) -> HRESULT;
+        fn set_property_value(&self) -> HRESULT;
+        fn set_default_endpoint(&self, device: PCWSTR, role: ERole) -> HRESULT;
+    }
+    const POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+
+    /// COM, for as long as this is kept. It must be the first thing made
+    /// and so the last let go. On a thread that already has it another
+    /// way, as the window's has, that way does as well.
+    struct Com(bool);
+
+    impl Com {
+        fn new() -> Self {
+            // SAFETY: matched by CoUninitialize when it succeeds.
+            Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+        }
+    }
+
+    impl Drop for Com {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: this thread's own initialising.
+                unsafe { CoUninitialize() }
+            }
+        }
+    }
+
+    fn enumerator() -> windows::core::Result<IMMDeviceEnumerator> {
+        // SAFETY: a plain creation of a system object.
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+    }
+
+    /// The device used for sound in, or for sound out.
+    fn usual(all: &IMMDeviceEnumerator, flow: EDataFlow, role: ERole) -> Option<IMMDevice> {
+        // SAFETY: a plain call.
+        unsafe { all.GetDefaultAudioEndpoint(flow, role) }.ok()
+    }
+
+    /// The system's own name for a device.
+    fn id_of(device: &IMMDevice) -> Option<String> {
+        // SAFETY: the string is ours to free once read.
+        unsafe {
+            let id = device.GetId().ok()?;
+            let text = id.to_string().ok();
+            CoTaskMemFree(Some(id.0.cast_const().cast()));
+            text
+        }
+    }
+
+    /// The number a device is known by here, made from the system's name for it.
+    fn number(id: &str) -> u32 {
+        id.bytes().fold(0x811c_9dc5, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193))
+    }
+
+    fn name_of(device: &IMMDevice) -> Option<String> {
+        // SAFETY: plain calls; the value frees itself.
+        unsafe { device.OpenPropertyStore(STGM_READ).ok()?.GetValue(&PKEY_Device_FriendlyName).ok().map(|value| value.to_string()) }
+    }
+
+    /// The devices for `flow` that are there to be used.
+    fn active(all: &IMMDeviceEnumerator, flow: EDataFlow) -> Vec<(String, IMMDevice)> {
+        // SAFETY: plain calls, each item asked for within the count given.
+        unsafe {
+            let Ok(found) = all.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else { return vec![] };
+            (0..found.GetCount().unwrap_or(0)).filter_map(|i| found.Item(i).ok()).filter_map(|d| Some((id_of(&d)?, d))).collect()
+        }
+    }
+
+    /// The loudness control of the device used for `flow`.
+    fn control(all: &IMMDeviceEnumerator, flow: EDataFlow) -> Option<IAudioEndpointVolume> {
+        // SAFETY: a plain call.
+        unsafe { usual(all, flow, eConsole)?.Activate(CLSCTX_ALL, None) }.ok()
+    }
+
+    pub fn read() -> Option<Levels> {
+        let _com = Com::new();
+        let all = enumerator().ok()?;
+        let out = control(&all, eRender)?;
+        // SAFETY: plain calls.
+        unsafe {
+            Some(Levels {
+                output: out.GetMasterVolumeLevelScalar().ok()?.clamp(0.0, 1.0),
+                muted: out.GetMute().ok()?.as_bool(),
+                input: control(&all, eCapture).and_then(|c| c.GetMasterVolumeLevelScalar().ok()).map(|l| l.clamp(0.0, 1.0)),
+            })
+        }
+    }
+
+    pub fn set(change: Change) -> bool {
+        let _com = Com::new();
+        let Ok(all) = enumerator() else { return false };
+        let flow = if matches!(change, Change::Input(_)) { eCapture } else { eRender };
+        let Some(control) = control(&all, flow) else { return false };
+        // SAFETY: plain calls; no context is given for the change.
+        unsafe {
+            match change {
+                Change::Output(level) | Change::Input(level) => control.SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null()),
+                Change::Muted(muted) => control.SetMute(muted, std::ptr::null()),
+            }
+        }
+        .is_ok()
+    }
+
+    pub fn devices() -> Vec<Device> {
+        let _com = Com::new();
+        let Ok(all) = enumerator() else { return vec![] };
+        let mut out = vec![];
+        for flow in [eRender, eCapture] {
+            let used = usual(&all, flow, eConsole).and_then(|d| id_of(&d));
+            for (id, device) in active(&all, flow) {
+                let Some(name) = name_of(&device).filter(|n| !n.is_empty()) else { continue };
+                let (input, default) = (flow == eCapture, used.as_ref() == Some(&id));
+                out.push(Device { id: number(&id), name, input, output: !input, default_input: input && default, default_output: !input && default });
+            }
+        }
+        out
+    }
+
+    /// Makes a device the one used for `roles`.
+    fn choose(id: u32, input: bool, roles: &[ERole]) -> bool {
+        let _com = Com::new();
+        let Ok(all) = enumerator() else { return false };
+        let Some((name, _)) = active(&all, if input { eCapture } else { eRender }).into_iter().find(|(name, _)| number(name) == id) else { return false };
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: the name ends with a zero and outlives the calls.
+        unsafe {
+            let Ok(policy) = CoCreateInstance::<_, IPolicyConfig>(&POLICY_CONFIG, None, CLSCTX_ALL) else { return false };
+            roles.iter().all(|role| policy.set_default_endpoint(PCWSTR(wide.as_ptr()), *role).is_ok())
+        }
+    }
+
+    /// For everything: apps, games and films, and calls.
+    pub fn set_default(id: u32, input: bool) -> bool {
+        choose(id, input, &[eConsole, eMultimedia, eCommunications])
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn this_computer_says_its_sound() {
+            let found = devices();
+            assert!(found.iter().filter(|d| d.default_output).count() <= 1 && found.iter().filter(|d| d.default_input).count() <= 1);
+            assert!(read().is_none_or(|l| (0.0..=1.0).contains(&l.output)));
+            if std::env::var_os("NEO_SHOW_SOUND").is_some() {
+                println!("levels: {:?}", read());
+                for d in &found {
+                    println!("{} | {} | default {}", d.name, if d.input { "in" } else { "out" }, d.default_input || d.default_output);
+                }
+            }
+        }
+
+        /// Sets everything to what it already is, which changes nothing, to
+        /// see that it may be set.
+        #[test]
+        fn what_is_so_can_be_set() {
+            if std::env::var_os("NEO_SET_SOUND").is_none() {
+                return;
+            }
+            let before = read().expect("something to play through");
+            assert!(set(Change::Output(before.output)) && set(Change::Muted(before.muted)));
+            if let Some(input) = before.input {
+                assert!(set(Change::Input(input)));
+            }
+            // The device already used for apps, for that use alone: the one
+            // for calls may have been chosen apart.
+            for d in devices().iter().filter(|d| d.default_input || d.default_output) {
+                assert!(choose(d.id, d.input, &[eConsole]), "{}", d.name);
+            }
+            let after = read().unwrap();
+            assert_eq!((after.muted, (after.output * 100.0).round()), (before.muted, (before.output * 100.0).round()));
+            assert_eq!(devices(), devices());
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 mod imp {
     use super::*;
 
@@ -205,6 +416,10 @@ pub fn command(change: Change) -> Option<(&'static str, Vec<String>)> {
 
 /// Makes a change. False if the system would not, or cannot be asked.
 pub fn set(change: Change) -> bool {
+    #[cfg(windows)]
+    if cfg!(windows) {
+        return windows_system::set(change);
+    }
     command(change).is_some_and(|(program, args)| run(program, &args.iter().map(String::as_str).collect::<Vec<_>>()).is_some())
 }
 

@@ -1,8 +1,11 @@
 //! Bundled typefaces. All are licensed under the SIL Open Font License 1.1
 //! (Manrope, JetBrains Mono) or ISC (Lucide); licence texts live in `assets/`.
 
-/// Family name of the interface typeface.
-pub const SANS: &str = "Manrope";
+/// Family name of the interface typeface, as the bundled files give it:
+/// every weight of them, cut from the variable font, kept the name of its
+/// lightest. Asked for as "Manrope" it is not found, and the system's own
+/// typeface is drawn in its place.
+pub const SANS: &str = "Manrope ExtraLight";
 /// Family name of the monospace typeface, used for numbers and code.
 pub const MONO: &str = "JetBrains Mono";
 /// Family name of the icon font.

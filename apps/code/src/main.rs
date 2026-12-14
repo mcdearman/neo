@@ -11,6 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod agent;
 mod dap;
 mod debug;
 mod git;
@@ -264,6 +265,8 @@ struct NeoCode {
     page: side::Page,
     side_shown: bool,
     source: side::Source,
+    /// The Agent panel beside the editor: Claude Code, for now.
+    agent: agent::host::Pane,
 }
 
 #[derive(Clone, Debug)]
@@ -338,6 +341,8 @@ enum Msg {
     /// See whether the mouse has rested on a word long enough.
     HoverTick,
     PopupKey(PopupKey),
+    /// Something for the Agent panel.
+    Agent(agent::PanelMsg),
 }
 
 impl NeoCode {
@@ -357,7 +362,7 @@ impl NeoCode {
             }
             nodes.push(Node { name: parts[parts.len() - 1].into(), path: path.to_string(), depth: parts.len() - 1, dir: false, expanded: false, source: Some(Source::Memory(text)) });
         }
-        let mut app = Self { project: "aurora".into(), nodes, tabs: vec![], active: None, dark: None, system: Cell::new(Scheme::Light), toast: None, keymap: Keymap::Vim, root: None, desktop: Desktop::load(), servers: intel::Servers::default(), run: None, runs: 0, runs_commands: !cfg!(test), settings: Default::default(), settings_seen: [None, None], config: None, recent: vec![], debug: None, debugs: 0, breakpoints: Default::default(), asking: None, debug_args: Default::default(), meadow: None, terminal: None, terminal_shown: false, editor_focus: 0, jumps: vec![], page: side::Page::Explorer, side_shown: true, source: Default::default() };
+        let mut app = Self { project: "aurora".into(), nodes, tabs: vec![], active: None, dark: None, system: Cell::new(Scheme::Light), toast: None, keymap: Keymap::Vim, root: None, desktop: Desktop::load(), servers: intel::Servers::default(), run: None, runs: 0, runs_commands: !cfg!(test), settings: Default::default(), settings_seen: [None, None], config: None, recent: vec![], debug: None, debugs: 0, breakpoints: Default::default(), asking: None, debug_args: Default::default(), meadow: None, terminal: None, terminal_shown: false, editor_focus: 0, jumps: vec![], page: side::Page::Explorer, side_shown: true, source: Default::default(), agent: Default::default() };
         for p in ["src/main.rs", "src/solar.rs", "Cargo.toml"] {
             if let Some(i) = app.nodes.iter().position(|n| n.path == p) {
                 app.update(Msg::Open(i));
@@ -396,9 +401,9 @@ impl NeoCode {
     }
 
     fn folder(root: &Path) -> Self {
-        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let root = lsp::real(&root);
         let (project, nodes) = Self::load(&root);
-        Self { project, nodes, tabs: vec![], active: None, dark: None, system: Cell::new(Scheme::Light), toast: None, keymap: Keymap::Vim, root: Some(root), desktop: Desktop::load(), servers: intel::Servers::default(), run: None, runs: 0, runs_commands: !cfg!(test), settings: Default::default(), settings_seen: [None, None], config: None, recent: vec![], debug: None, debugs: 0, breakpoints: Default::default(), asking: None, debug_args: Default::default(), meadow: None, terminal: None, terminal_shown: false, editor_focus: 0, jumps: vec![], page: side::Page::Explorer, side_shown: true, source: Default::default() }
+        Self { project, nodes, tabs: vec![], active: None, dark: None, system: Cell::new(Scheme::Light), toast: None, keymap: Keymap::Vim, root: Some(root), desktop: Desktop::load(), servers: intel::Servers::default(), run: None, runs: 0, runs_commands: !cfg!(test), settings: Default::default(), settings_seen: [None, None], config: None, recent: vec![], debug: None, debugs: 0, breakpoints: Default::default(), asking: None, debug_args: Default::default(), meadow: None, terminal: None, terminal_shown: false, editor_focus: 0, jumps: vec![], page: side::Page::Explorer, side_shown: true, source: Default::default(), agent: Default::default() }
     }
 
     /// The folder a file belongs to: the nearest one above it that looks
@@ -413,7 +418,7 @@ impl NeoCode {
 
     /// Starts on a folder, or on a file with its project open around it.
     fn at(path: &Path) -> Self {
-        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let path = lsp::real(&path);
         if path.is_dir() {
             return Self::folder(&path);
         }
@@ -462,7 +467,7 @@ impl NeoCode {
             self.toast = Some("Save or close your changed files before opening another folder.".into());
             return;
         }
-        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let dir = lsp::real(&dir);
         if !dir.is_dir() {
             self.toast = Some(format!("{} is not a folder.", dir.display()));
             return;
@@ -502,7 +507,7 @@ impl NeoCode {
     /// Opens what was dropped on the window: a folder as the project, or a
     /// file in a tab, switching to the file's folder if it is not in this one.
     fn open_dropped(&mut self, path: &Path) {
-        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let path = lsp::real(&path);
         if path.is_dir() {
             return self.open_folder(&path);
         }
@@ -711,6 +716,7 @@ impl NeoCode {
             }
             Msg::Jump => self.ask(intel::Ask::Definition),
             Msg::PopupKey(key) => self.popup_key(key),
+            Msg::Agent(m) => self.agent_update(m),
             Msg::Keys(i) => {
                 self.keymap = KEYMAPS.get(i).map_or(Keymap::Plain, |(k, _)| *k);
                 for t in &mut self.tabs {
@@ -874,7 +880,7 @@ impl App for NeoCode {
                     .separator()
                     .push(MenuEntry::new("Toggle Breakpoint  (F9)", Msg::Margin(self.active_tab().map_or(0, |t| t.doc.cursor().line))).enabled(file_open))
             },
-            keys.fold(Menu::new("View").push(MenuEntry::new(if self.side_shown { "Hide Side Pane" } else { "Show Side Pane" }, Msg::ToggleSide).shortcut(Shortcut::command("b"))).push(MenuEntry::new("Explorer", Msg::Page(side::Page::Explorer)).shortcut(Shortcut::command("e").shift())).push(MenuEntry::new("Source Control", Msg::Page(side::Page::SourceControl)).shortcut(Shortcut::command("g").shift())).separator().push(MenuEntry::new(if self.terminal_shown { "Hide Terminal  (Ctrl+Tab)" } else { "Terminal  (Ctrl+Tab)" }, Msg::ToggleTerminal)).push(MenuEntry::new(if self.is_dark() { "Light Appearance" } else { "Dark Appearance" }, Msg::ToggleScheme)).separator(), Menu::push),
+            keys.fold(Menu::new("View").push(MenuEntry::new(if self.side_shown { "Hide Side Pane" } else { "Show Side Pane" }, Msg::ToggleSide).shortcut(Shortcut::command("b"))).push(MenuEntry::new("Explorer", Msg::Page(side::Page::Explorer)).shortcut(Shortcut::command("e").shift())).push(MenuEntry::new("Source Control", Msg::Page(side::Page::SourceControl)).shortcut(Shortcut::command("g").shift())).separator().push(MenuEntry::new(if self.terminal_shown { "Hide Terminal  (Ctrl+Tab)" } else { "Terminal  (Ctrl+Tab)" }, Msg::ToggleTerminal)).push(MenuEntry::new(if self.agent.shown() { "Hide Agent" } else { "Agent" }, Msg::Agent(agent::PanelMsg::Toggle)).shortcut(Shortcut::command("l"))).push(MenuEntry::new(if self.is_dark() { "Light Appearance" } else { "Dark Appearance" }, Msg::ToggleScheme)).separator(), Menu::push),
         ]
     }
 
@@ -936,8 +942,9 @@ impl NeoCode {
                 })
                 .push(Divider::vertical());
         }
-        let body = body.push(self.main());
-        let all = column().width(Length::Fill).height(Length::Fill).push(body).push(Divider::horizontal()).push(self.status_bar());
+        let body = body.push(self.main()).push_if(self.agent.shown(), || row().height(Length::Fill).push(Divider::vertical()).push(self.agent_view()).into());
+        // Lines set the whole off from the top bar and from the status bar.
+        let all = column().width(Length::Fill).height(Length::Fill).push(Divider::horizontal()).push(body).push(Divider::horizontal()).push(self.status_bar());
         mouse_area(all).on_drop(Msg::Dropped).into()
     }
 }
@@ -1690,6 +1697,27 @@ mod tests {
     }
 
     #[test]
+    fn a_server_still_loading_says_so() {
+        let mut s = Served::new("lsp-loading", "pub fn one() {}\n");
+        let status = |s: &Served| s.h.app().server_status(s.tab()).map(|(said, _)| said);
+        assert_eq!(status(&s).as_deref(), Some("rust-analyzer"));
+        s.says(json!({ "method": "experimental/serverStatus", "params": { "health": "ok", "quiescent": false } }));
+        assert_eq!(status(&s).as_deref(), Some("rust-analyzer is loading…"));
+        // An empty answer meanwhile is put down to that, not to there being nothing.
+        s.sent();
+        s.h.app_mut().update(Msg::Ask(intel::Ask::Hover));
+        let ask = s.request("textDocument/hover");
+        s.says(json!({ "id": ask["id"], "result": null }));
+        assert!(s.h.app().toast.as_deref().is_some_and(|t| t.contains("still loading")), "{:?}", s.h.app().toast);
+        s.says(json!({ "method": "experimental/serverStatus", "params": { "health": "ok", "quiescent": true } }));
+        assert_eq!(status(&s).as_deref(), Some("rust-analyzer"));
+        s.h.app_mut().update(Msg::Ask(intel::Ask::Hover));
+        let ask = s.request("textDocument/hover");
+        s.says(json!({ "id": ask["id"], "result": null }));
+        assert_eq!(s.h.app().toast.as_deref(), Some("Nothing to say about that."));
+    }
+
+    #[test]
     fn opening_and_editing_a_file_keeps_its_server_up_to_date() {
         let mut s = Served::new("lsp-sync", "pub fn one() {}\n");
         let opened = s.sent();
@@ -2049,7 +2077,7 @@ mod tests {
         std::fs::write(dir.join("src/other.rs"), "fn elsewhere() {}\n").unwrap();
         let mut app = NeoCode::folder(&dir);
         let root = app.root.clone().unwrap();
-        let (file, other) = (root.join("src/lib.rs"), root.join("src/other.rs"));
+        let (file, other) = (root.join("src").join("lib.rs"), root.join("src").join("other.rs"));
         let lib = app.nodes.iter().position(|n| n.name == "lib.rs").unwrap();
         app.update(Msg::Open(lib));
         let mut h = Harness::new(app, Size::new(1280.0, 820.0)).unwrap();
@@ -2221,7 +2249,7 @@ mod tests {
         std::fs::create_dir_all(other.join("src")).unwrap();
         let lib = other.join("src/helpers.rs");
         std::fs::write(&lib, "// helpers\n\npub fn helper() {}\npub fn deeper() {}\n").unwrap();
-        let lib = lib.canonicalize().unwrap();
+        let lib = crate::lsp::real(&lib);
         s.h.app_mut().update(Msg::Edit(Action::Click { pos: Pos::new(1, 11), select: false }));
         assert!(!s.h.app().menus()[2].entries.iter().any(|e| e.label == "Back" && e.message.is_some()), "nowhere to go back to yet");
         s.sent();
@@ -2491,7 +2519,9 @@ mod tests {
         let ask = s.request("textDocument/definition");
         // A file that is not there to open says where it was meant to be.
         s.says(json!({ "id": ask["id"], "result": { "uri": "file:///elsewhere/std.rs", "range": { "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 1 } } } }));
-        assert!(s.h.app().toast.as_deref().unwrap().contains("/elsewhere/std.rs"));
+        let toast = s.h.app().toast.clone().unwrap();
+        // Spelt as the system spells paths.
+        assert!(toast.contains(if cfg!(windows) { r"elsewhere\std.rs" } else { "/elsewhere/std.rs" }), "{toast}");
     }
 
     #[test]
@@ -2603,11 +2633,39 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(500));
         }
-        let Some(EditorPopup::Text(text)) = h.app().editor_popup(h.app().active_tab().unwrap()) else { panic!("no hover") };
+        // Plain, or with its code coloured, as rust-analyzer's usually is.
+        let text = match h.app().editor_popup(h.app().active_tab().unwrap()) {
+            Some(EditorPopup::Text(text)) => text,
+            Some(EditorPopup::Rich(lines)) => lines.into_iter().map(|l| l.text).collect::<Vec<_>>().join("
+"),
+            other => panic!("no hover: {other:?}, {:?}", h.app().toast),
+        };
         assert!(text.contains("answer") && text.contains("u32"), "{text}");
         if let Some(out) = std::env::var_os("NEO_SNAPSHOT_DIR") {
             h.save_png(PathBuf::from(out).join("code-lsp.png"), 1.0).unwrap();
         }
+    }
+
+    #[test]
+    fn the_disk_is_looked_through_for_servers_once_not_at_every_view() {
+        let dir = project("summary-once");
+        let program = dir.join(if cfg!(windows) { "rust-analyzer.exe" } else { "rust-analyzer" });
+        std::fs::write(&program, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut app = NeoCode::folder(&dir);
+        app.update(Msg::LspDirs(vec![dir.clone()]));
+        let first = app.servers_summary();
+        assert!(first.starts_with("Found: rust-analyzer."), "{first}");
+        // Gone from the disk, it is still in what was worked out: nothing looks again.
+        std::fs::remove_file(&program).unwrap();
+        assert_eq!(app.servers_summary(), first);
+        // Told where to look afresh, it does.
+        app.update(Msg::LspDirs(vec![dir.clone()]));
+        assert!(app.servers_summary().starts_with("None found."));
     }
 
     #[test]

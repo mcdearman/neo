@@ -1,10 +1,11 @@
-//! The network: what this computer is connected by, and Wi-Fi on and off.
+//! The network: what this computer is connected by.
 //!
-//! macOS is asked through `networksetup`, which answers without leave
-//! and changes Wi-Fi's power for the user who is logged in. Linux is
-//! asked through NetworkManager's `nmcli`. What is passing over the
-//! network is System Monitor's to show.
+//! macOS is asked through `networksetup` and Linux through
+//! NetworkManager's `nmcli`. Windows is asked for its adapters
+//! directly. Wi-Fi is `wifi`'s, and what is passing over the network
+//! is System Monitor's to show.
 
+use std::net::IpAddr;
 use std::process::Stdio;
 
 /// One way this computer can be on a network: Wi-Fi, Ethernet, a bridge.
@@ -20,7 +21,8 @@ pub struct Connection {
     pub router: Option<String>,
     /// Whether the address was given by the network (DHCP) or set by hand.
     pub automatic: bool,
-    /// The name servers set for it by hand; none means the network's own.
+    /// The name servers set for it by hand, none meaning the network's
+    /// own; on Windows, those it is using.
     pub dns: Vec<String>,
     pub wifi: bool,
 }
@@ -35,8 +37,6 @@ impl Connection {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Network {
     pub connections: Vec<Connection>,
-    /// Whether Wi-Fi is turned on, where there is Wi-Fi and it says.
-    pub wifi_on: Option<bool>,
 }
 
 /// Reads `networksetup -listallhardwareports`: each port's name, its
@@ -74,15 +74,6 @@ pub fn parse_dns(text: &str) -> Vec<String> {
     text.lines().map(str::trim).filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_hexdigit() || c == '.' || c == ':')).map(str::to_owned).collect()
 }
 
-/// Reads `networksetup -getairportpower <device>`: `Wi-Fi Power (en0): On`.
-pub fn parse_power(text: &str) -> Option<bool> {
-    match text.trim().rsplit(':').next()?.trim() {
-        "On" => Some(true),
-        "Off" => Some(false),
-        _ => None,
-    }
-}
-
 /// Reads `nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device`: each device
 /// with its kind, its state and the network it is on.
 #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
@@ -100,9 +91,177 @@ pub fn parse_nmcli(text: &str) -> Vec<Connection> {
         .collect()
 }
 
-fn run(program: &str, args: &[&str]) -> Option<String> {
+/// An adapter as Windows describes it.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Debug, Default)]
+pub struct Adapter {
+    /// What the user knows it by: "Ethernet", "Wi-Fi".
+    pub name: String,
+    /// The hardware or driver: "Intel(R) Ethernet Controller I225-V".
+    pub description: String,
+    pub mac: Vec<u8>,
+    /// The kind of interface, by the number the internet registry gives it.
+    pub kind: u32,
+    pub up: bool,
+    /// A real port or radio, and not one made up by a VPN or a virtual machine.
+    pub hardware: bool,
+    pub dhcp: bool,
+    pub addresses: Vec<IpAddr>,
+    pub gateways: Vec<IpAddr>,
+    pub dns: Vec<IpAddr>,
+}
+
+/// Interface kinds: a loop back to this computer, and Wi-Fi.
+const LOOPBACK: u32 = 24;
+const IEEE80211: u32 = 71;
+
+/// Whether an address says there is a network: not one the computer gave
+/// itself for want of any, nor one good only on the wire it is on.
+fn reaches(address: &IpAddr) -> bool {
+    match address {
+        IpAddr::V4(a) => !(a.is_link_local() || a.is_loopback() || a.is_unspecified()),
+        IpAddr::V6(a) => !((a.segments()[0] & 0xffc0) == 0xfe80 || a.is_loopback() || a.is_unspecified()),
+    }
+}
+
+/// The adapters worth showing. Windows has many that are not how this
+/// computer is connected: VPNs not in use, WSL's and Hyper-V's own,
+/// Bluetooth's. Shown are those with an address that are either real
+/// hardware or have a router, and Wi-Fi whether or not it is connected.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn from_adapters(adapters: &[Adapter]) -> Vec<Connection> {
+    let mut out: Vec<(bool, Connection)> = adapters
+        .iter()
+        .filter(|a| a.kind != LOOPBACK)
+        .filter_map(|a| {
+            // The usual sort of address first, where there are both.
+            let address = a.up.then(|| a.addresses.iter().filter(|x| reaches(x)).min_by_key(|x| x.is_ipv6())).flatten();
+            let router = a.gateways.iter().filter(|x| !x.is_unspecified()).min_by_key(|x| x.is_ipv6());
+            let wifi = a.kind == IEEE80211;
+            let shown = (address.is_some() && (a.hardware || router.is_some())) || (wifi && a.hardware);
+            shown.then(|| {
+                let connection = Connection {
+                    name: a.name.clone(),
+                    device: a.description.clone(),
+                    mac: a.mac.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":"),
+                    address: address.map(IpAddr::to_string),
+                    router: address.and(router).map(IpAddr::to_string),
+                    automatic: a.dhcp,
+                    // Not the placeholders Windows lists where a network names none for IPv6.
+                    dns: a.dns.iter().filter(|x| address.is_some() && !matches!(x, IpAddr::V6(v) if v.segments()[0] == 0xfec0)).map(IpAddr::to_string).collect(),
+                    wifi,
+                };
+                (a.hardware, connection)
+            })
+        })
+        .collect();
+    out.sort_by_key(|(hardware, c)| (!c.connected(), !hardware, !c.wifi, c.name.clone()));
+    out.into_iter().map(|(_, c)| c).collect()
+}
+
+/// Asks Windows for its adapters.
+#[cfg(windows)]
+fn adapters() -> Vec<Adapter> {
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetAdaptersAddresses, GetIfEntry2, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_DHCP_ENABLED, MIB_IF_ROW2};
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6, SOCKET_ADDRESS};
+
+    /// SAFETY: `at` is one of the addresses Windows filled in.
+    unsafe fn address(at: &SOCKET_ADDRESS) -> Option<IpAddr> {
+        unsafe {
+            let family = at.lpSockaddr.as_ref()?.sa_family;
+            if family == AF_INET {
+                let four = &*at.lpSockaddr.cast::<SOCKADDR_IN>();
+                // Kept in the order the network sends it.
+                Some(IpAddr::from(four.sin_addr.S_un.S_addr.to_ne_bytes()))
+            } else if family == AF_INET6 {
+                Some(IpAddr::from((*at.lpSockaddr.cast::<SOCKADDR_IN6>()).sin6_addr.u.Byte))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// SAFETY: `at` is null or a string Windows ended with a zero.
+    unsafe fn wide(at: *const u16) -> String {
+        if at.is_null() {
+            return String::new();
+        }
+        unsafe {
+            let length = (0..).take_while(|i| *at.add(*i) != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(at, length))
+        }
+    }
+
+    let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
+    let mut size: u32 = 32 * 1024;
+    // Held in eight-byte words, as what is written into it needs.
+    let mut buffer: Vec<u64> = vec![];
+    let mut result = ERROR_BUFFER_OVERFLOW;
+    // Asked again if adapters came between being measured and being listed.
+    for _ in 0..3 {
+        buffer.resize((size as usize).div_ceil(8), 0);
+        // SAFETY: the buffer is at least `size` bytes.
+        result = unsafe { GetAdaptersAddresses(u32::from(AF_UNSPEC), flags, std::ptr::null(), buffer.as_mut_ptr().cast(), &mut size) };
+        if result != ERROR_BUFFER_OVERFLOW {
+            break;
+        }
+    }
+    if result != NO_ERROR {
+        return vec![];
+    }
+    let mut found = vec![];
+    // SAFETY: on success the buffer holds a list linked through `Next`, and
+    // every pointer in it points within the buffer, which outlives the walk.
+    unsafe {
+        let mut next = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        while let Some(a) = next.as_ref() {
+            let mut row: MIB_IF_ROW2 = std::mem::zeroed();
+            row.InterfaceLuid = a.Luid;
+            // The first of the row's flags says it is hardware.
+            let hardware = GetIfEntry2(&mut row) == NO_ERROR && row.InterfaceAndOperStatusFlags._bitfield & 1 != 0;
+            let mut adapter = Adapter {
+                name: wide(a.FriendlyName),
+                description: wide(a.Description),
+                mac: a.PhysicalAddress[..(a.PhysicalAddressLength as usize).min(a.PhysicalAddress.len())].to_vec(),
+                kind: a.IfType,
+                up: a.OperStatus == IfOperStatusUp,
+                hardware,
+                dhcp: a.Anonymous2.Flags & IP_ADAPTER_DHCP_ENABLED != 0,
+                ..Default::default()
+            };
+            let mut at = a.FirstUnicastAddress;
+            while let Some(x) = at.as_ref() {
+                adapter.addresses.extend(address(&x.Address));
+                at = x.Next;
+            }
+            let mut at = a.FirstGatewayAddress;
+            while let Some(x) = at.as_ref() {
+                adapter.gateways.extend(address(&x.Address));
+                at = x.Next;
+            }
+            let mut at = a.FirstDnsServerAddress;
+            while let Some(x) = at.as_ref() {
+                adapter.dns.extend(address(&x.Address));
+                at = x.Next;
+            }
+            found.push(adapter);
+            next = a.Next;
+        }
+    }
+    found
+}
+
+pub(crate) fn run(program: &str, args: &[&str]) -> Option<String> {
     let out = neo_desktop::command(neo_desktop::fs::tool(program)).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The device a Mac has Wi-Fi on, from what it says of its ports.
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn wifi_port(ports: &str) -> Option<String> {
+    parse_ports(ports).into_iter().find(|c| c.wifi).map(|c| c.device)
 }
 
 /// Asks the system how this computer is connected. It takes a moment:
@@ -118,11 +277,10 @@ pub fn read() -> Network {
                 c.dns = run("/usr/sbin/networksetup", &["-getdnsservers", &c.name]).map(|t| parse_dns(&t)).unwrap_or_default();
             }
         }
-        let wifi_on = connections.iter().find(|c| c.wifi).and_then(|c| run("/usr/sbin/networksetup", &["-getairportpower", &c.device])).and_then(|t| parse_power(&t));
         // What is connected, and Wi-Fi whether or not it is; a Mac lists a dozen ports it has nothing on.
         connections.retain(|c| c.connected() || c.wifi);
         connections.sort_by_key(|c| (!c.connected(), !c.wifi));
-        return Network { connections, wifi_on };
+        return Network { connections };
     }
     if cfg!(unix) {
         let mut connections = run("nmcli", &["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device"]).map(|t| parse_nmcli(&t)).unwrap_or_default();
@@ -134,22 +292,12 @@ pub fn read() -> Network {
             c.address = value("IP4.ADDRESS").map(|a| a.split('/').next().unwrap_or(&a).to_owned());
             c.router = value("IP4.GATEWAY");
         }
-        let wifi_on = run("nmcli", &["radio", "wifi"]).map(|t| t.trim() == "enabled");
-        return Network { connections, wifi_on };
+        return Network { connections };
     }
+    #[cfg(windows)]
+    return Network { connections: from_adapters(&adapters()) };
+    #[cfg(not(windows))]
     Network::default()
-}
-
-/// Turns Wi-Fi on or off. An error says why it could not be.
-pub fn set_wifi(device: &str, on: bool) -> Result<(), String> {
-    let done = if cfg!(target_os = "macos") {
-        run("/usr/sbin/networksetup", &["-setairportpower", device, if on { "on" } else { "off" }])
-    } else if cfg!(unix) {
-        run("nmcli", &["radio", "wifi", if on { "on" } else { "off" }])
-    } else {
-        None
-    };
-    done.map(|_| ()).ok_or_else(|| "The system would not change Wi-Fi. It may need an administrator.".into())
 }
 
 #[cfg(test)]
@@ -170,12 +318,52 @@ mod tests {
     }
 
     #[test]
-    fn name_servers_and_wifi_power_are_read() {
+    fn name_servers_and_connections_are_read() {
         assert_eq!(parse_dns("1.1.1.1\n2606:4700:4700::1111\n"), ["1.1.1.1", "2606:4700:4700::1111"]);
         assert_eq!(parse_dns("There aren't any DNS Servers set on Wi-Fi.\n"), Vec::<String>::new());
-        assert_eq!((parse_power("Wi-Fi Power (en0): On\n"), parse_power("Wi-Fi Power (en0): Off"), parse_power("en4 is not a Wi-Fi interface.")), (Some(true), Some(false), None));
         let found = parse_nmcli("wlp3s0:wifi:connected:Home Network\nenp2s0:ethernet:unavailable:\nlo:loopback:unmanaged:\ndocker0:bridge:unmanaged:\n");
         assert_eq!(found.iter().map(|c| (c.name.as_str(), c.device.as_str(), c.wifi)).collect::<Vec<_>>(), [("Wi-Fi: Home Network", "wlp3s0", true), ("Ethernet", "enp2s0", false)]);
+    }
+
+    #[test]
+    fn of_windows_many_adapters_those_that_connect_are_shown() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        let adapter = |name: &str, kind, up, hardware, addresses: &[&str], gateway: Option<&str>| Adapter { name: name.into(), description: format!("{name} adapter"), mac: vec![0xa1, 2, 3, 4, 5, 0x0f], kind, up, hardware, dhcp: true, addresses: addresses.iter().map(|a| ip(a)).collect(), gateways: gateway.into_iter().map(ip).collect(), dns: vec![ip("10.0.0.1"), ip("fec0:0:0:ffff::1")] };
+        let found = from_adapters(&[
+            // Not in use: no address but the one it gave itself.
+            adapter("VPN tap", 53, false, false, &["169.254.52.238"], None),
+            // WSL's own: an address, but no way out by it.
+            adapter("vEthernet (WSL)", 6, true, false, &["172.26.112.1"], None),
+            adapter("Loopback", LOOPBACK, true, false, &["127.0.0.1"], None),
+            // A virtual switch that does carry the connection.
+            adapter("vEthernet (External)", 6, true, false, &["192.168.1.9"], Some("192.168.1.1")),
+            adapter("Ethernet", 6, true, true, &["fe80::1", "2001:db8::5", "10.0.0.5"], Some("10.0.0.1")),
+            // Wi-Fi is listed though it is on nothing.
+            adapter("Wi-Fi", IEEE80211, false, true, &["169.254.1.2"], None),
+            // A cable that is not plugged in is not.
+            adapter("Ethernet 2", 6, false, true, &[], None),
+        ]);
+        assert_eq!(found.iter().map(|c| (c.name.as_str(), c.connected())).collect::<Vec<_>>(), [("Ethernet", true), ("vEthernet (External)", true), ("Wi-Fi", false)]);
+        let wired = &found[0];
+        assert_eq!((wired.address.as_deref(), wired.router.as_deref(), wired.automatic, wired.mac.as_str()), (Some("10.0.0.5"), Some("10.0.0.1"), true, "a1:02:03:04:05:0f"));
+        assert_eq!((wired.dns.as_slice(), wired.device.as_str(), wired.wifi), (&["10.0.0.1".to_owned()][..], "Ethernet adapter", false));
+        assert!(found[2].wifi && found[2].dns.is_empty() && found[2].router.is_none());
+        assert!(from_adapters(&[]).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn this_computer_says_how_it_is_connected() {
+        let all = adapters();
+        // Every Windows computer has at least the loop back to itself.
+        assert!(all.iter().any(|a| a.kind == LOOPBACK && a.addresses.contains(&"127.0.0.1".parse().unwrap())), "{all:?}");
+        let net = read();
+        assert!(net.connections.iter().all(|c| c.connected() || c.wifi), "{net:?}");
+        if std::env::var_os("NEO_SHOW_NETWORK").is_some() {
+            for c in &net.connections {
+                println!("{} ({}): {:?} via {:?}, dhcp {}, dns {:?}", c.name, c.device, c.address, c.router, c.automatic, c.dns);
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]

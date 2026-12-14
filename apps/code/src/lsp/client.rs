@@ -42,10 +42,31 @@ pub fn read_message(r: &mut impl BufRead) -> std::io::Result<Option<Value>> {
     serde_json::from_slice(&body).map(Some).map_err(std::io::Error::other)
 }
 
+/// `path` without the `\\?\` that Windows puts before a canonical path.
+/// Language servers, and most other programs, do not read it, and a path
+/// with it never equals the same path as a server sends it back.
+pub fn plain(path: PathBuf) -> PathBuf {
+    if cfg!(windows) {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+/// The one spelling of `path` used throughout: canonical, and plain.
+pub fn real(path: &Path) -> PathBuf {
+    path.canonicalize().map(plain).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// A file's address in the form the protocol uses.
 pub fn uri(path: &Path) -> String {
     let mut out = String::from("file://");
-    let text = path.to_string_lossy().replace('\\', "/");
+    let text = plain(path.to_path_buf()).to_string_lossy().replace('\\', "/");
     if !text.starts_with('/') {
         out.push('/');
     }
@@ -73,8 +94,19 @@ pub fn path_of(uri: &str) -> Option<PathBuf> {
         }
     }
     let path = String::from_utf8(bytes).ok()?;
-    // Windows addresses look like `/C:/folder`.
-    let path = if cfg!(windows) { path.trim_start_matches('/').to_owned() } else { path };
+    // Windows addresses look like `/c:/folder`: spelt as Windows spells
+    // them, `C:\folder`, to match the paths of the files open.
+    let path = if cfg!(windows) {
+        let rest = path.trim_start_matches('/');
+        // Without a drive letter, from the root of the current drive.
+        let mut p = if rest.as_bytes().get(1) == Some(&b':') { rest.to_owned() } else { format!("/{rest}") }.replace('/', "\\");
+        if p.as_bytes().get(1) == Some(&b':') {
+            p[..1].make_ascii_uppercase();
+        }
+        p
+    } else {
+        path
+    };
     Some(PathBuf::from(path))
 }
 
@@ -234,6 +266,9 @@ pub struct Client {
     /// Characters after which the server wants to be asked for completions.
     pub triggers: Vec<char>,
     pub can_format: bool,
+    /// The server says it is still reading the project, and will not know
+    /// all it could if asked now. rust-analyzer says so; others do not.
+    pub loading: bool,
     /// The server can say what each stretch of a file is.
     pub can_colour: bool,
     /// Whether it offers things to do above lines of a file.
@@ -355,7 +390,7 @@ impl Client {
     /// A client writing to `out`. It starts the handshake at once; other
     /// messages wait until the server answers it.
     pub fn new(out: Box<dyn Write + Send>, root: &Path) -> Self {
-        let mut client = Self { out, child: None, next_id: 1, pending: HashMap::new(), ready: false, queued: vec![], utf8: false, triggers: vec![], can_format: false, can_colour: false, can_lens: false, commands: vec![], program: None, legend: vec![], errors: Default::default() };
+        let mut client = Self { out, child: None, next_id: 1, pending: HashMap::new(), ready: false, queued: vec![], utf8: false, triggers: vec![], can_format: false, loading: false, can_colour: false, can_lens: false, commands: vec![], program: None, legend: vec![], errors: Default::default() };
         let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let params = json!({
             "processId": std::process::id(),
@@ -376,8 +411,9 @@ impl Client {
                 },
                 "workspace": { "semanticTokens": { "refreshSupport": true }, "codeLens": { "refreshSupport": true } },
                 // rust-analyzer only offers Run and Debug to an editor that
-                // says it knows what those commands mean.
-                "experimental": { "commands": { "commands": ["rust-analyzer.runSingle", "rust-analyzer.debugSingle"] } },
+                // says it knows what those commands mean. It also says when it
+                // has done loading, if asked to.
+                "experimental": { "commands": { "commands": ["rust-analyzer.runSingle", "rust-analyzer.debugSingle"] }, "serverStatusNotification": true },
             },
         });
         let id = client.take_id(Pending::Initialize);
@@ -585,6 +621,10 @@ impl Client {
             (None, Some("window/showMessage")) if message["params"]["type"].as_u64().is_some_and(|t| t <= 2) => {
                 message["params"]["message"].as_str().map(|m| vec![Event::Message(m.to_owned())]).unwrap_or_default()
             }
+            (None, Some("experimental/serverStatus")) => {
+                self.loading = message["params"]["quiescent"].as_bool() == Some(false);
+                vec![]
+            }
             (None, Some(_)) => vec![],
             (Some(id), None) => {
                 let Some(what) = id.as_u64().and_then(|id| self.pending.remove(&id)) else { return vec![] };
@@ -780,6 +820,20 @@ mod tests {
         assert_eq!(address, "file:///home/me/my%20project/na%C3%AFve%231.rs");
         assert_eq!(path_of(&address).as_deref(), Some(path));
         assert_eq!(path_of("https://example.com/x"), None);
+    }
+
+    /// On Windows a path goes out without `\\?\` and comes back as Windows
+    /// spells it, whatever case the server gave the drive letter.
+    #[test]
+    #[cfg(windows)]
+    fn windows_paths_go_out_plain_and_come_back_the_same() {
+        let open = Path::new(r"C:\Users\me\my project\src\lib.rs");
+        assert_eq!(uri(Path::new(r"\\?\C:\Users\me\my project\src\lib.rs")), "file:///C:/Users/me/my%20project/src/lib.rs");
+        assert_eq!(path_of("file:///c:/Users/me/my%20project/src/lib.rs").as_deref(), Some(open));
+        assert_eq!(path_of(&uri(open)).as_deref(), Some(open));
+        assert_eq!(plain(PathBuf::from(r"\\?\UNC\server\share\x.rs")), PathBuf::from(r"\\server\share\x.rs"));
+        let here = real(Path::new(env!("CARGO_MANIFEST_DIR")));
+        assert!(!here.to_string_lossy().starts_with(r"\\?\") && here.is_dir(), "{here:?}");
     }
 
     #[test]

@@ -2380,7 +2380,8 @@ impl Apollo {
 
     /// The window's content, with whatever is over it.
     fn whole_view(&self) -> Element<Msg> {
-        let content = if self.asking_reset { self.reset_sheet() } else { self.content() };
+        // Shaped alike with the sheet or without, so the page keeps its scroll positions.
+        let content = if self.asking_reset { self.reset_sheet() } else { neo_desktop::ui::over(self.content(), None) };
         self.desktop.with_settings(content, "Apollo Settings", Msg::Desktop, vec![])
     }
 }
@@ -2401,10 +2402,7 @@ impl Apollo {
         };
         let page = split(self.sidebar(), main);
         // The menu of models hangs over everything, from the control that opened it.
-        match self.choosing {
-            Some((job, at)) => stack().width(Length::Fill).height(Length::Fill).push(page).push(popup_menu(at, self.model_menu(job), Msg::CloseChoice)).into(),
-            None => page,
-        }
+        neo_desktop::ui::over(page, self.choosing.map(|(job, at)| popup_menu(at, self.model_menu(job), Msg::CloseChoice).into()))
     }
 
     /// The models that can do one of the three jobs (answer, see, embed),

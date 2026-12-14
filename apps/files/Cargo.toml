@@ -10,8 +10,23 @@ neo.workspace = true
 neo-desktop.workspace = true
 # For thumbnails in the grid view.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }
-# For copying a path.
+# For the clipboard: paths, and files cut or copied.
 arboard = { version = "3.6", default-features = false, features = ["wayland-data-control"] }
+# For compressing and extracting archives, inside Files, so the same everywhere
+# (zstd is its C library, built with the rest).
+zip = { version = "9.6", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64", "bzip2", "lzma", "xz", "zstd", "chrono"] }
+tar = "0.4.46"
+flate2 = "1.1"
+bzip2 = "0.6"
+lzma-rust2 = { version = "0.22", default-features = false, features = ["std", "encoder", "optimization", "xz"] }
+zstd = { version = "0.14", features = ["zstdmt"] }
+# For the times of files in a ZIP archive, which are local times.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+sevenz-rust2 = { version = "0.25", default-features = false, features = ["compress", "util", "bzip2", "deflate"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# For saying that files on the clipboard were cut, as Explorer does.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_UI_Shell"] }

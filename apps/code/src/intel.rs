@@ -13,6 +13,8 @@ pub struct Servers {
     /// The folders servers are looked for in, once that is known. Working
     /// it out asks the login shell, so it happens off the main thread.
     pub dirs: Option<Vec<PathBuf>>,
+    /// Which servers are installed in them, in words, once worked out.
+    summary: std::cell::OnceCell<String>,
     /// The running servers by name, each with the number of its launch, so
     /// that word from one that has been replaced can be told apart.
     pub clients: HashMap<&'static str, (u64, Client)>,
@@ -112,6 +114,7 @@ impl NeoCode {
     /// The search is done: start servers for the files already open.
     pub(crate) fn servers_found(&mut self, dirs: Vec<PathBuf>) {
         self.servers.dirs = Some(dirs);
+        self.servers.summary = Default::default();
         for i in 0..self.tabs.len() {
             self.lsp_open(i);
         }
@@ -239,7 +242,9 @@ impl NeoCode {
                 }
             } else if let Some(said) = said {
                 // No copy would start: pass on what the last one said.
-                self.servers.problems.insert(name, format!("{name} would not start: {said}"));
+                // rustup's stand-in for a component that was never added.
+                let hint = if said.contains("Unknown binary") && said.contains("toolchain") { format!(" Running `rustup component add {name}` installs it.") } else { String::new() };
+                self.servers.problems.insert(name, format!("{name} would not start: {said}{hint}"));
             }
         }
     }
@@ -284,8 +289,10 @@ impl NeoCode {
                     }
                     return;
                 }
+                let loading = self.servers.clients.get(name).is_some_and(|(_, c)| c.loading);
                 match (text, self.tabs.get_mut(i)) {
                     (Some(text), Some(t)) => t.popup = Some(Popup::Hover(text, None)),
+                    _ if loading => self.toast = Some(format!("{name} is still loading the project. Try again in a moment.")),
                     _ => self.toast = Some("Nothing to say about that.".into()),
                 }
             }
@@ -457,7 +464,7 @@ impl NeoCode {
     /// work there too. False if it could not be opened.
     pub(crate) fn show_file(&mut self, path: &Path) -> bool {
         // Servers do not always spell a path the way the tree does.
-        let real = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let real = lsp::real(path);
         let showing = |app: &Self| app.active_tab().is_some_and(|t| t.disk.as_deref() == Some(path) || t.disk.as_deref() == Some(real.as_path()));
         if let Some(i) = self.tabs.iter().position(|t| t.disk.as_deref() == Some(path) || t.disk.as_deref() == Some(real.as_path())) {
             self.active = Some(i);
@@ -679,6 +686,7 @@ impl NeoCode {
         }
         let name = t.server?;
         Some(match (self.servers.clients.get(name), self.servers.problems.get(name)) {
+            (Some((_, c)), _) if c.ready() && c.loading => (format!("{name} is loading…"), Tone::Muted),
             (Some((_, c)), _) if c.ready() => (name.to_owned(), Tone::Muted),
             (Some(_), _) => (format!("{name} is starting…"), Tone::Muted),
             (None, Some(why)) => (why.clone(), Tone::Warn),
@@ -688,8 +696,16 @@ impl NeoCode {
     }
 
     /// Which servers are installed here, for the settings panel.
+    ///
+    /// Worked out once for the folders there are to look in: the view asks
+    /// every time it is built, and looking is thousands of questions to
+    /// the file system, which on Windows took a seventh of a second.
     pub(crate) fn servers_summary(&self) -> String {
         let Some(dirs) = &self.servers.dirs else { return "Looking for language servers…".into() };
+        self.servers.summary.get_or_init(|| Self::summarize(dirs)).clone()
+    }
+
+    fn summarize(dirs: &[PathBuf]) -> String {
         let (found, missing): (Vec<_>, Vec<_>) = lsp::all().iter().partition(|s| !lsp::find_in(dirs, s).is_empty());
         let names = |list: &[&lsp::ServerSpec]| list.iter().map(|s| s.name).collect::<Vec<_>>().join(", ");
         let summary = match (found.is_empty(), missing.is_empty()) {

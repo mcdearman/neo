@@ -22,7 +22,10 @@ Done:
   - They share one appearance file, and every app restyles live when Settings changes it.
 - **Linux integration:** `.desktop` entries, Wayland app IDs and `dist/install.sh`.
 
-Not yet done: nothing has run on a real Linux session. Everything type-checks for Linux, but it has only been run on macOS.
+- **The Neo desktop, begun:** `neo-bar`, the panel of stage 2, as an ordinary window that the compositor knows by its app ID, so nothing needs layer-shell yet. The compositor of stage 3 is being made in a project of its own, for an Arch image.
+  - On Wayland, which cannot hide a window, Armature takes a hidden app's window away and makes it again.
+
+Not yet done: a whole Linux session. NeoBar, NeoShell and the Launcher have been run on Wayland, in Sway with no screen (2026-12-13), and the rest only type-checked.
 
 ## Stage 1: apps that run on any Linux desktop
 

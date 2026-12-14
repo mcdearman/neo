@@ -13,5 +13,14 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 rfd = "0.17.2"
 serde_json = "1.0.151"
 
+[target.'cfg(windows)'.dependencies]
+# What adapters there are, and their addresses; and Wi-Fi.
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_WiFi", "Win32_Networking_WinSock"] }
+# The radios; Bluetooth: the devices paired with it. Sound: its devices
+# and how loud they are.
+windows = { version = "0.62", features = ["Devices_Bluetooth", "Devices_Enumeration", "Devices_Radios", "Foundation", "Foundation_Collections", "Win32_Devices_FunctionDiscovery", "Win32_Foundation", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem"] }
+windows-core = "0.62"
+windows-collections = "0.3"
+
 [build-dependencies]
 cc = "1"

@@ -1,0 +1,17 @@
+[package]
+name = "neo-video"
+description = "Video playback, shared by Videos and NeoCap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+neo.workspace = true
+neo-desktop.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Playing the sound ourselves, so that the picture can keep time with it.
+cpal = "0.15"
+
+[build-dependencies]
+cc = "1"

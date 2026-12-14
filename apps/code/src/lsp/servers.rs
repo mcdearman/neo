@@ -162,6 +162,27 @@ fn usual_dirs(home: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+/// Servers that other editors' extensions bring with them, newest first:
+/// VS Code's Rust extension carries its own rust-analyzer. Last in the
+/// search, so a copy the user installed is tried first, but there when
+/// that copy is only rustup's stand-in for a component never added, which
+/// starts and at once says "Unknown binary".
+fn editor_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![];
+    for editor in [".vscode", ".vscode-insiders", ".cursor", ".vscode-oss"] {
+        let mut found: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(home.join(editor).join("extensions"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("rust-lang.rust-analyzer-"))
+            .filter_map(|e| Some((e.metadata().and_then(|m| m.modified()).ok()?, e.path().join("server"))))
+            .collect();
+        found.sort_by(|a, b| b.0.cmp(&a.0));
+        dirs.extend(found.into_iter().map(|(_, d)| d));
+    }
+    dirs
+}
+
 /// The `PATH` the user's shell sets up when they log in, which is where
 /// their own tools usually are. `None` if the shell does not answer soon.
 fn login_shell_path() -> Option<String> {
@@ -186,6 +207,7 @@ pub fn search_dirs() -> Vec<PathBuf> {
     }
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
     dirs.extend(usual_dirs(&home));
+    dirs.extend(editor_dirs(&home));
     // Where a language's own installer was told to put it.
     dirs.extend(std::env::var_os("MEADOW_HOME").map(|h| PathBuf::from(h).join("bin")));
     let mut seen = std::collections::HashSet::new();
@@ -245,6 +267,20 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(if runnable { 0o755 } else { 0o644 })).unwrap();
         }
         let _ = runnable;
+    }
+
+    #[test]
+    fn the_rust_analyzer_vs_code_brings_is_found_newest_first() {
+        let home = scratch("editors");
+        let old = home.join(".vscode/extensions/rust-lang.rust-analyzer-0.3.1-win32-x64/server");
+        program(&old, "rust-analyzer", true);
+        std::thread::sleep(Duration::from_millis(30));
+        let new = home.join(".vscode/extensions/rust-lang.rust-analyzer-0.3.2-win32-x64/server");
+        program(&new, "rust-analyzer", true);
+        std::fs::create_dir_all(home.join(".vscode/extensions/someone.else-1.0/server")).unwrap();
+        assert_eq!(editor_dirs(&home), [new, old]);
+        assert!(editor_dirs(&home.join("nobody")).is_empty());
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

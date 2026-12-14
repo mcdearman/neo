@@ -28,6 +28,7 @@
 
 pub mod apollo;
 mod appearance;
+pub mod capture_keys;
 pub mod autostart;
 pub mod config;
 pub mod displays;
@@ -180,7 +181,8 @@ impl Desktop {
     /// `heading` titles the panel, and `extra` is the app's own settings
     /// rows, shown above the ones every app has.
     pub fn with_settings<M: Clone + 'static>(&self, view: impl Into<Element<M>>, heading: &str, wrap: impl Fn(DesktopMsg) -> M + Clone + 'static, extra: Vec<Element<M>>) -> Element<M> {
-        if self.settings_open { ui::settings_panel(self, view.into(), heading, wrap, extra) } else { view.into() }
+        // Shaped alike open or not, so the view keeps its scroll positions.
+        if self.settings_open { ui::settings_panel(self, view.into(), heading, wrap, extra) } else { ui::over(view, None) }
     }
 }
 

@@ -8,6 +8,4 @@ license.workspace = true
 [dependencies]
 neo.workspace = true
 neo-desktop.workspace = true
-
-[build-dependencies]
-cc = "1"
+neo-video.workspace = true

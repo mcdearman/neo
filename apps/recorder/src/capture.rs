@@ -390,6 +390,59 @@ struct Kept {
     sounds: Vec<crate::sound::Source>,
     /// The sounds being handed to it, where NeoCap takes them itself.
     _sound: Vec<crate::sound::Feed>,
+    /// The piece being written when last looked, and since when it has been.
+    newest: Option<(PathBuf, Instant)>,
+}
+
+/// How long one piece may go on being written before the recording is
+/// taken to have stopped though ffmpeg has not. The screen's capture can
+/// stop sending pictures without ending (seen on Windows, 2026-11-22),
+/// while the sound goes on; pieces are cut only at a picture, so one piece
+/// then grows for ever, holding sound alone, and every replay saved has to
+/// copy all of it and has no picture.
+const STALLED: Duration = Duration::from_secs(PIECE as u64 * 5);
+
+/// Removes the pieces earlier runs of NeoCap left in `temp`. A run that is
+/// ended by force, or whose recorder was, cannot tidy up after itself, and
+/// a recording stuck on one piece leaves gigabytes. Only one NeoCap runs at
+/// a time, so every folder but this run's own is left over.
+fn sweep_ended(temp: &Path) {
+    let ours = format!("neo-cap-replay-{}-", std::process::id());
+    for entry in std::fs::read_dir(temp).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("neo-cap-replay-") && !name.starts_with(&ours) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// The pieces in `dir` with anything in them, oldest first.
+fn pieces_in(dir: &Path) -> Vec<(std::time::SystemTime, PathBuf)> {
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            (meta.len() > 0 && e.path().extension().is_some_and(|x| x == "ts")).then_some((meta.modified().ok()?, e.path()))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+impl Kept {
+    /// Whether the same piece has been the one written for too long.
+    fn stalled(&mut self, now: Instant) -> bool {
+        let newest = pieces_in(&self.dir).pop().map(|(_, p)| p);
+        match &self.newest {
+            Some((piece, since)) if newest.as_ref() == Some(piece) => now.duration_since(*since) > STALLED,
+            _ => {
+                self.newest = newest.map(|p| (p, now));
+                false
+            }
+        }
+    }
 }
 
 impl Replay {
@@ -399,10 +452,15 @@ impl Replay {
     /// sounds `options` asks for.
     pub fn start(minutes: u32, displays: &[u32], on: Option<(i32, i32)>, options: Options) -> Result<Self, String> {
         let displays: Vec<u32> = if displays.is_empty() { vec![placed(&self::displays(), None, on).0] } else { displays.to_vec() };
+        sweep_ended(&std::env::temp_dir());
+        // A folder for each start: the one before may still be finishing,
+        // and removes its own folder when it has.
+        static STARTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let start = STARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut each = vec![];
         for display in displays {
             let (input, encode) = taken_in_the_background(display)?;
-            let dir = std::env::temp_dir().join(format!("neo-cap-replay-{}-{display}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("neo-cap-replay-{}-{start}-{display}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).map_err(|e| format!("Could not make room for the background recording: {e}"))?;
             let mut cmd = neo_desktop::command("ffmpeg");
@@ -418,15 +476,18 @@ impl Replay {
                 let _ = std::fs::remove_dir_all(&dir);
                 return Err(format!("The background recording stopped as soon as it started ({status}). {}", permission_hint()));
             }
-            each.push(Kept { display, child: Some(child), dir, sounds, _sound: feeds });
+            each.push(Kept { display, child: Some(child), dir, sounds, _sound: feeds, newest: None });
         }
         Ok(Self { each, minutes, began: Instant::now() })
     }
 
     /// Whether it is still going: the recorder ends itself when the
     /// screen is locked or the displays change, and is then begun again.
+    /// Also not if a display's picture has stopped coming (see [`STALLED`]),
+    /// so that it is begun again too.
     pub fn running(&mut self) -> bool {
-        self.each.iter_mut().all(|k| k.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))))
+        let now = Instant::now();
+        self.each.iter_mut().all(|k| k.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))) && !k.stalled(now))
     }
 
     pub fn minutes(&self) -> u32 {
@@ -440,16 +501,7 @@ impl Replay {
         self.each
             .iter()
             .map(|k| {
-                let mut found: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&k.dir)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter_map(|e| {
-                        let meta = e.metadata().ok()?;
-                        (meta.len() > 0 && e.path().extension().is_some_and(|x| x == "ts")).then_some((meta.modified().ok()?, e.path()))
-                    })
-                    .collect();
-                found.sort();
+                let found = pieces_in(&k.dir);
                 // The oldest of a full round is about to be written over.
                 let kept = (self.minutes.max(1) * 60 / PIECE + 1) as usize;
                 let from = found.len().saturating_sub(kept);
@@ -1218,6 +1270,43 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_background_recording_stuck_on_one_piece_is_taken_to_have_stopped() {
+        let dir = std::env::temp_dir().join(format!("neo-cap-stall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut kept = Kept { display: 0, child: None, dir: dir.clone(), sounds: vec![], _sound: vec![], newest: None };
+        let t = Instant::now();
+        assert!(!kept.stalled(t), "nothing written yet is not stuck");
+        std::fs::write(dir.join("piece-0000.ts"), "a").unwrap();
+        assert!(!kept.stalled(t));
+        assert!(!kept.stalled(t + STALLED), "a piece being written for a while is not stuck");
+        // A new piece begun: the time starts again from there.
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(dir.join("piece-0001.ts"), "b").unwrap();
+        assert!(!kept.stalled(t + STALLED * 2));
+        assert!(!kept.stalled(t + STALLED * 3));
+        // The same one written for longer than a piece ever takes.
+        assert!(kept.stalled(t + STALLED * 3 + Duration::from_secs(1)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_earlier_runs_left_behind_is_cleared_and_nothing_else() {
+        let temp = std::env::temp_dir().join(format!("neo-cap-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let ours = temp.join(format!("neo-cap-replay-{}-0", std::process::id()));
+        let old = temp.join("neo-cap-replay-1-0");
+        let other = temp.join("someone-elses");
+        for d in [&ours, &old, &other] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("piece-0000.ts"), "x").unwrap();
+        }
+        sweep_ended(&temp);
+        assert!(ours.exists() && other.exists() && !old.exists());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
 
     /// Counts the frames of a GIF.
     #[cfg(target_os = "macos")]

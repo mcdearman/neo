@@ -14,7 +14,7 @@
 //! straight away, `--screenshot` takes a screenshot instead, `--for SECONDS` stops by itself, `--mic` records the
 //! microphone, `--gif` saves a GIF instead of a movie, and `--include-bar`
 //! lets the recording bar appear in the recording. `--hidden` starts in the
-//! tray without showing the window, which is how it starts at login.
+//! tray without showing anything, which is how it starts at login.
 //!
 //! For scripts: `--screenshot` with `--hidden`, or with `--out FILE`, takes
 //! the picture and ends, showing nothing. The file's name is printed; it
@@ -32,33 +32,48 @@
 //! a screenshot instead: a PNG of the screen, a window or the framed area,
 //! saved and also copied to the clipboard, ready to paste.
 //!
+//! NeoCap shows itself as a pane that slides in from the left of the screen
+//! the pointer is on, over everything else, which is dimmed: what records at
+//! the top, the recordings below, and a player beside it for watching one
+//! (see `pane`). It goes when clicked away from. Command+Shift+R on macOS,
+//! Ctrl+Shift+R elsewhere, brings it out from anywhere, set to record the
+//! whole screen, puts it away again, and stops a recording.
+//!
+//! With background recording on, Command+Option+S (Ctrl+Alt+S) saves the
+//! last few minutes from anywhere, without showing anything but a
+//! notification. All three shortcuts can be changed in the pane's Settings.
+//!
 //! While recording, the window shrinks to a small bar with the time, Pause
-//! and Stop, kept out of the recording where the system allows. Command+
-//! Shift+R on macOS, Ctrl+Shift+R elsewhere, brings up the window from
-//! anywhere, set to record the whole screen, and stops a recording. In Area mode the window becomes a hollow
-//! frame: drag and resize it over what you want, then press Record.
+//! and Stop, kept out of the recording where the system allows. In Area mode
+//! the window becomes a hollow frame: drag and resize it over what you want,
+//! then press Record.
 
 // Release builds on Windows open no console window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod capture;
+mod hotkeys;
 mod identify;
+mod library;
+mod pane;
 mod sound;
 mod media;
 mod tray;
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use global_hotkey::hotkey::{Code, HotKey, Modifiers as HotMods};
+use global_hotkey::hotkey::{Code, HotKey};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use neo::prelude::*;
 use neo::{Color, Cx, CursorIcon, DrawCx, Event, EventCx, Key, KeyEvent, Limits, Point, PointerButton, Proxy, Rect, ResizeEdge, Size, Status, TextLayout, TextStyle, Widget, WindowGeometry, WindowRequest, WindowState};
-use neo_desktop::fs::{human_size, user_dir};
-use neo_desktop::ui::notice;
+use neo_desktop::capture_keys::{self, Action, Combo};
+use neo_desktop::fs::user_dir;
 use neo_desktop::Desktop;
 
 use capture::{Options, Saved, Session, Target, WindowInfo};
+use pane::Watching;
 use tray::{Tray, TrayAction, TrayState};
 
 /// Where the NeoCap that is running notes the port it hears on, and what
@@ -68,7 +83,14 @@ fn inbox_file() -> PathBuf {
 }
 const SHOW: &str = "\u{1}show";
 
+/// The window's size before it knows the screen's.
 const POPUP: Size = Size { w: 460.0, h: 700.0 };
+/// How long the pane takes to slide in or out.
+const SLIDE: Duration = Duration::from_millis(200);
+/// How long the pane is held off the screen first, while its window is put
+/// up: on Windows a window is some 150 ms from being asked for to being
+/// seen, and without this the slide is half over by then.
+const HOLD: Duration = Duration::from_millis(if cfg!(windows) { 120 } else { 0 });
 /// The bar shown while recording.
 const BAR: Size = Size { w: 300.0, h: 60.0 };
 const FRAME: Size = Size { w: 760.0, h: 520.0 };
@@ -79,10 +101,12 @@ const HANDLE: f32 = 10.0;
 const GRAB: f32 = 16.0;
 /// Below this width the frame's controls shrink to icons.
 const NARROW: f32 = 640.0;
-const SHOT_SHORTCUT: &str = if cfg!(target_os = "macos") { "⌘⇧S" } else { "Ctrl+Shift+S" };
-const SHORTCUT: &str = if cfg!(target_os = "macos") { "⌘⇧R" } else { "Ctrl+Shift+R" };
-/// Saves what the background recording holds.
-const REPLAY_SHORTCUT: &str = if cfg!(target_os = "macos") { "⌥⌘S" } else { "Ctrl+Alt+S" };
+/// What the pane is showing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Page {
+    Main,
+    Settings,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -148,8 +172,40 @@ struct Recorder {
     /// Kept alive so the shortcut stays registered.
     hotkeys: Option<GlobalHotKeyManager>,
     hotkey_error: Option<String>,
-    /// Another program holds the key that saves the background recording.
-    replay_key_taken: bool,
+    /// The shortcuts, in the order of [`Action::ALL`]; `None` if turned off.
+    keys: [Option<Combo>; 3],
+    /// Those the system has bound.
+    bound: Vec<(Action, HotKey)>,
+    /// Those another program has.
+    taken: Vec<Action>,
+    /// Whether the pane was up when last looked: see [`Recorder::settle`].
+    up: bool,
+    /// When the pane began to slide in, and to slide out, while it is.
+    opened: Option<Instant>,
+    leaving: Option<Instant>,
+    /// The display the pane comes out on, in physical pixels.
+    place: Option<Rect>,
+    /// The window has the keyboard.
+    has_focus: bool,
+    /// Until when losing the keyboard does not put the pane away: other
+    /// copies of NeoCap are showing the displays their numbers.
+    quiet_until: Option<Instant>,
+    /// Where the area frame was put when it last came up.
+    framed_at: Option<Point>,
+    page: Page,
+    /// The shortcut being chosen, and why what was pressed would not do.
+    rebinding: Option<Action>,
+    key_note: Option<String>,
+    /// The recordings listed in the pane, and what has been seen inside
+    /// them, each with the size it then was.
+    clips: Vec<library::Clip>,
+    looks: HashMap<PathBuf, (u64, Option<(neo::Image, f64)>)>,
+    /// Those being looked into.
+    looking: HashSet<PathBuf>,
+    /// The recording in the pane's player.
+    watching: Option<Watching>,
+    volume: f32,
+    muted: bool,
     tray: Option<Tray>,
     tray_state: TrayState,
     /// Start at login. Saved in `recorder.conf`.
@@ -277,8 +333,36 @@ enum Msg {
     ReplaySaved(Result<Saved, String>),
     /// See that the background recording is still going.
     ReplayCheck,
-    /// Whether this app's window is glass when the desktop's windows are.
-    Glass(bool),
+    /// A shortcut was pressed: the system's number for it.
+    Pressed(u32),
+    /// The pane's page.
+    Show(Page),
+    /// Begin choosing a shortcut, or leave off.
+    Rebind(Option<Action>),
+    /// A key pressed while choosing one.
+    Captured(KeyEvent),
+    ResetKeys,
+    /// The pane moves on as it slides.
+    PaneTick,
+    /// The window gained or lost the keyboard.
+    Focus(bool),
+    /// The dimmed screen beside the pane was clicked.
+    Outside,
+    /// Look again at what has been recorded.
+    Library,
+    /// What was seen inside a recording that was this size.
+    Looked(PathBuf, u64, Option<library::Look>),
+    /// Play a recording in the pane, and put the player away.
+    Watch(PathBuf),
+    Unwatch,
+    Toggle,
+    Seek(f32),
+    Skip(f64),
+    Volume(f32),
+    Mute,
+    PlayerTick,
+    ShowFile(PathBuf),
+    OpenFolder,
     Hide,
     Quit,
     Geometry(WindowGeometry),
@@ -405,7 +489,25 @@ impl Recorder {
             proxy: None,
             hotkeys: None,
             hotkey_error: None,
-            replay_key_taken: false,
+            keys: Action::ALL.map(|a| Some(a.default_keys())),
+            bound: vec![],
+            taken: vec![],
+            up: false,
+            opened: None,
+            leaving: None,
+            place: None,
+            has_focus: false,
+            quiet_until: None,
+            framed_at: None,
+            page: Page::Main,
+            rebinding: None,
+            key_note: None,
+            clips: vec![],
+            looks: HashMap::new(),
+            looking: HashSet::new(),
+            watching: None,
+            volume: 1.0,
+            muted: false,
             tray: None,
             tray_state: TrayState::default(),
             autostart: false,
@@ -524,7 +626,8 @@ impl Recorder {
     fn stop(&mut self) {
         let Some(session) = self.session.take() else { return };
         self.phase = Phase::Saving;
-        self.shown = true;
+        // Nothing comes up over what was being recorded: the news of it does.
+        self.shown = false;
         let gif = self.gif;
         match self.proxy.clone() {
             // Joining parts and making a GIF take a while; keep the window responsive.
@@ -583,9 +686,11 @@ impl Recorder {
             note = note.image(&saved.path);
         }
         // Tests must not reach a NeoShell that happens to be running here.
-        if !cfg!(test) && note.send() {
+        let sent = !cfg!(test) && note.send();
+        // With the pane already out, the recording appears in its list.
+        if sent || (self.shown && recording) {
             self.phase = Phase::Idle;
-            self.shown = false;
+            self.refresh_library();
         } else {
             self.phase = Phase::Done(saved);
             self.shown = true;
@@ -773,6 +878,190 @@ impl Widget<Msg> for PickArea {
     }
 }
 
+impl Recorder {
+    /// Whether NeoCap is the frame around an area to be recorded.
+    fn framing(&self) -> bool {
+        self.shown && self.mode == Mode::Area && self.phase == Phase::Idle
+    }
+
+    /// Whether the pane is what NeoCap is showing.
+    fn pane_up(&self) -> bool {
+        self.shown && !self.busy() && !self.framing() && matches!(self.phase, Phase::Idle | Phase::Done(_) | Phase::Failed(_) | Phase::Saving)
+    }
+
+    fn slides(&self) -> bool {
+        self.proxy.is_some() && !self.desktop.appearance.reduce_motion
+    }
+
+    /// How far out the pane is, from 0 to 1.
+    fn out(&self) -> f32 {
+        let eased = |gone: Duration| 1.0 - (1.0 - (gone.as_secs_f32() / SLIDE.as_secs_f32()).clamp(0.0, 1.0)).powi(3);
+        match (self.leaving, self.opened) {
+            (Some(since), _) => 1.0 - eased(since.elapsed()),
+            (None, Some(since)) => eased(since.elapsed().saturating_sub(HOLD)),
+            (None, None) => 1.0,
+        }
+    }
+
+    /// The display the pane covers, in logical pixels.
+    fn covered(&self) -> Option<Rect> {
+        let by = self.scale.max(1.0);
+        self.place.map(|p| Rect::new(p.x / by, p.y / by, p.w / by, p.h / by)).or((self.screen != Rect::ZERO).then_some(self.screen))
+    }
+
+    fn open_pane(&mut self) {
+        self.shown = true;
+        self.leaving = None;
+    }
+
+    /// Slides the pane away, or puts away whatever else is shown.
+    fn close_pane(&mut self) {
+        if self.pane_up() && self.slides() {
+            self.watching = None;
+            self.leaving.get_or_insert_with(Instant::now);
+        } else {
+            self.shown = false;
+        }
+    }
+
+    /// Takes up what follows from the pane or the frame having come or gone.
+    fn settle(&mut self) {
+        if self.framing() {
+            if self.framed_at.is_none() {
+                // Where it was last, else in the middle of the screen.
+                let s = self.screen;
+                self.framed_at = self.home.or((s != Rect::ZERO).then(|| Point::new((s.x + (s.w - FRAME.w) * 0.5).round(), (s.y + (s.h - FRAME.h) * 0.5).round())));
+            }
+        } else if self.framed_at.take().is_some() && self.frame != Rect::ZERO {
+            self.home = Some(Point::new(self.frame.x, self.frame.y));
+        }
+        let up = self.pane_up();
+        if up == std::mem::replace(&mut self.up, up) {
+            return;
+        }
+        self.leaving = None;
+        self.opened = (up && self.slides()).then(Instant::now);
+        if up {
+            // Where the pointer is, as the system's own overlays come out.
+            if self.proxy.is_some() {
+                self.place = pane::display_under_pointer();
+            }
+            self.refresh_library();
+        } else {
+            // Nothing goes on playing out of sight.
+            self.watching = None;
+            self.page = Page::Main;
+            self.key_note = None;
+            if self.rebinding.take().is_some() {
+                self.register_keys();
+            }
+        }
+    }
+
+    /// Lists the recordings there are, and looks into those not yet seen.
+    fn refresh_library(&mut self) {
+        self.clips = library::recent(&self.dir);
+        let Some(proxy) = self.proxy.clone() else { return };
+        let wanted: Vec<(PathBuf, u64)> = self
+            .clips
+            .iter()
+            .filter(|c| !self.looking.contains(&c.path) && self.looks.get(&c.path).is_none_or(|(bytes, _)| *bytes != c.bytes))
+            .map(|c| (c.path.clone(), c.bytes))
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        self.looking.extend(wanted.iter().map(|(path, _)| path.clone()));
+        std::thread::spawn(move || {
+            for (path, bytes) in wanted {
+                let look = library::look(&path);
+                proxy.send(Msg::Looked(path, bytes, look));
+            }
+        });
+    }
+
+    /// Binds the shortcuts as they now are. While one is being chosen none
+    /// is bound, so that whatever is pressed reaches the pane.
+    fn register_keys(&mut self) {
+        let Some(manager) = &self.hotkeys else { return };
+        for (_, key) in self.bound.drain(..) {
+            let _ = manager.unregister(key);
+        }
+        if self.rebinding.is_some() {
+            return;
+        }
+        self.taken.clear();
+        for action in Action::ALL {
+            let Some(key) = self.keys[action.index()].as_ref().and_then(hotkeys::bound) else { continue };
+            // Each on its own, so that if something else has one the others are still had.
+            match manager.register(key) {
+                Ok(()) => self.bound.push((action, key)),
+                Err(_) => self.taken.push(action),
+            }
+        }
+    }
+
+    /// Gives `action` the keys chosen, unless another program has them.
+    fn set_keys(&mut self, action: Action, keys: Option<Combo>) {
+        let old = std::mem::replace(&mut self.keys[action.index()], keys.clone());
+        self.rebinding = None;
+        self.key_note = None;
+        self.register_keys();
+        if let Some(new) = &keys
+            && self.taken.contains(&action)
+        {
+            self.key_note = Some(format!("Another program has {}. Choose other keys.", new.shown()));
+            self.keys[action.index()] = old;
+            self.register_keys();
+            return;
+        }
+        // Tests must not write over the user's settings.
+        if !cfg!(test)
+            && let Err(e) = capture_keys::save(action, keys.as_ref())
+        {
+            self.key_note = Some(format!("The keys work now, but could not be saved: {e}"));
+        }
+        self.replay_note = None;
+    }
+
+    /// A key pressed while a shortcut is being chosen.
+    fn choose_key(&mut self, k: &KeyEvent) {
+        let Some(action) = self.rebinding else { return };
+        if !k.pressed || k.repeat {
+            return;
+        }
+        let m = k.modifiers;
+        let alone = !(m.ctrl || m.alt || m.shift || m.logo);
+        match k.key {
+            Key::Escape if alone => {
+                self.rebinding = None;
+                self.key_note = None;
+                self.register_keys();
+            }
+            Key::Delete | Key::Backspace if alone => self.set_keys(action, None),
+            _ => {
+                // A modifier on its own is the beginning of something.
+                let Some(keys) = hotkeys::pressed(k) else { return };
+                if !hotkeys::fit_for_anywhere(&keys) {
+                    self.key_note = Some("Hold Ctrl, Alt or Win with it, or use a function key.".into());
+                } else if let Some(other) = Action::ALL.into_iter().find(|a| *a != action && self.keys[a.index()].as_ref() == Some(&keys)) {
+                    self.key_note = Some(format!("Those are already the keys to: {}.", other.label().to_lowercase()));
+                } else {
+                    self.set_keys(action, Some(keys));
+                }
+            }
+        }
+    }
+
+    /// The player's volume as it should now be.
+    fn apply_volume(&mut self) {
+        let volume = if self.muted { 0.0 } else { self.volume };
+        if let Some(player) = self.watching.as_mut().and_then(|w| w.player.as_mut()) {
+            player.set_volume(volume);
+        }
+    }
+}
+
 impl App for Recorder {
     type Message = Msg;
 
@@ -781,7 +1070,7 @@ impl App for Recorder {
     }
 
     fn window(&self) -> WindowSettings {
-        WindowSettings { size: POPUP, min_size: Some(Size::new(240.0, 150.0)), app_id: Some("org.neo.Recorder".into()), ..Default::default() }
+        WindowSettings { size: POPUP, min_size: Some(Size::new(240.0, 150.0)), app_id: Some("org.neo.Recorder".into()), skip_taskbar: true, ..Default::default() }
     }
 
     fn theme(&self, system: Scheme) -> Theme {
@@ -790,7 +1079,6 @@ impl App for Recorder {
 
     fn window_state(&self) -> WindowState {
         let recording = self.busy();
-        let framing = self.mode == Mode::Area && self.phase == Phase::Idle;
         // Not until the screen has been taken as it stood: the overlay is not to be in that.
         if self.phase == Phase::Picking && self.overlay && !self.stilling {
             // Over the whole screen, and out of the picture it is about to take.
@@ -800,19 +1088,35 @@ impl App for Recorder {
             // Over the whole screen for an instant, without taking the keyboard.
             return WindowState { visible: true, always_on_top: true, bare: true, size: Some(Size::new(self.screen.w, self.screen.h)), position: Some(Point::new(self.screen.x, self.screen.y)), hidden_from_capture: true, passive: true };
         }
+        if recording {
+            return WindowState { visible: true, always_on_top: true, bare: true, size: Some(BAR), position: Some(self.bar_origin()), hidden_from_capture: !self.include_bar, passive: false };
+        }
+        if self.framing() {
+            // The area frame has to sit over what it frames.
+            return WindowState { visible: true, always_on_top: true, bare: true, size: Some(FRAME), position: self.framed_at, hidden_from_capture: false, passive: false };
+        }
+        // The pane: the window is the whole display, clear but for what is
+        // drawn, and is kept so while out of sight, ready to be shown.
+        // Recordings do not have it in them.
+        let covered = self.covered();
         WindowState {
-            // Out of the way for the instant a screenshot is taken.
-            visible: !matches!(self.phase, Phase::Shooting(_)) && (recording || self.shown),
-            // Only the overlays float: the area frame, which has to sit over
-            // what it frames, and the recording bar. The ordinary window
-            // goes behind whatever the user clicks, like any other.
-            always_on_top: recording || framing,
-            bare: recording || framing,
-            size: Some(if recording { BAR } else if framing { FRAME } else { POPUP }),
-            position: if recording { Some(self.bar_origin()) } else { self.home },
-            hidden_from_capture: recording && !self.include_bar,
+            visible: self.pane_up(),
+            always_on_top: true,
+            bare: true,
+            size: Some(covered.map_or(POPUP, |r| Size::new(r.w, r.h))),
+            position: covered.map(|r| Point::new(r.x, r.y)),
+            hidden_from_capture: !self.include_bar,
             passive: false,
         }
+    }
+
+    fn on_window_focus(&self, focused: bool) -> Option<Msg> {
+        Some(Msg::Focus(focused))
+    }
+
+    fn on_exit(&mut self) {
+        // The programs playing a recording would otherwise carry on.
+        self.watching = None;
     }
 
     fn on_close(&self) -> Option<Msg> {
@@ -836,6 +1140,7 @@ impl App for Recorder {
         if self.auto_shot {
             proxy.send(Msg::Screenshot);
         }
+        self.settle();
         if !self.register_hotkey {
             return;
         }
@@ -853,36 +1158,23 @@ impl App for Recorder {
         // Which encoder this computer has is found out now, behind the
         // window, so that the first recording does not wait to learn it.
         capture::warm();
-        let primary = if cfg!(target_os = "macos") { HotMods::SUPER } else { HotMods::CONTROL };
-        let hotkey = HotKey::new(Some(primary | HotMods::SHIFT), Code::KeyR);
-        let shot_hotkey = HotKey::new(Some(primary | HotMods::SHIFT), Code::KeyS);
-        let shot_id = shot_hotkey.id();
-        let more_id = Self::more_key().id();
-        let replay_hotkey = HotKey::new(Some(primary | HotMods::ALT), Code::KeyS);
-        let replay_id = replay_hotkey.id();
-        match GlobalHotKeyManager::new().and_then(|m| m.register_all(&[hotkey, shot_hotkey]).map(|_| m)) {
+        match GlobalHotKeyManager::new() {
             Ok(manager) => {
                 GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
                     if e.state() == HotKeyState::Pressed {
-                        proxy.send(if e.id() == more_id {
-                            Msg::PickMore
-                        } else if e.id() == replay_id {
-                            Msg::SaveReplay
-                        } else if e.id() == shot_id {
-                            Msg::ScreenshotHotkey
-                        } else {
-                            Msg::Hotkey
-                        });
+                        proxy.send(Msg::Pressed(e.id()));
                     }
                 }));
-                // On its own, so that if something else has it the others are still had;
-                // and said, since otherwise the key would seem to do nothing.
-                self.replay_key_taken = manager.register(replay_hotkey).is_err();
-                if self.replay_key_taken && self.replay_minutes > 0 {
-                    let why = format!("Another program has {REPLAY_SHORTCUT}, so it cannot save the background recording. Save now in NeoCap's window still does.");
+                self.hotkeys = Some(manager);
+                self.register_keys();
+                // Said, since otherwise the key would seem to do nothing.
+                if let Some(keys) = self.key_name(Action::SaveReplay)
+                    && self.taken.contains(&Action::SaveReplay)
+                    && self.replay_minutes > 0
+                {
+                    let why = format!("Another program has {keys}, so it cannot save the background recording. Choose other keys in NeoCap's settings.");
                     neo_desktop::notify::Notification::new("NeoCap's key is taken", why).send();
                 }
-                self.hotkeys = Some(manager);
             }
             Err(e) => self.hotkey_error = Some(e.to_string()),
         }
@@ -903,6 +1195,18 @@ impl App for Recorder {
             }
             _ => {}
         }
+        if self.opened.is_some() || self.leaving.is_some() {
+            subs.push(Subscription::every(Duration::from_millis(15), Msg::PaneTick));
+        }
+        // For what is recorded, or deleted, while the pane is out.
+        if self.pane_up() {
+            subs.push(Subscription::every(Duration::from_secs(2), Msg::Library));
+        }
+        if let Some(watching) = self.watching.as_ref().filter(|w| w.player.is_some()) {
+            // Every frame while playing; a slower look while paused, which
+            // still picks up the picture after a seek.
+            subs.push(Subscription::every(Duration::from_millis(if watching.playing { 16 } else { 120 }), Msg::PlayerTick));
+        }
         // The background recording is looked in on now and then.
         if self.replay_minutes > 0 && self.register_hotkey {
             subs.push(Subscription::every(Duration::from_secs(5), Msg::ReplayCheck));
@@ -913,7 +1217,10 @@ impl App for Recorder {
     fn on_key(&self, k: &KeyEvent) -> Option<Msg> {
         match k.key {
             Key::Escape if self.phase == Phase::Picking && self.overlay => Some(Msg::PickCancel),
-            Key::Enter if self.phase == Phase::Idle => Some(if self.intent == Intent::Screenshot { Msg::Screenshot } else { Msg::Record }),
+            // What is on top goes first: the player, then the settings, then the pane.
+            Key::Escape if self.watching.is_some() => Some(Msg::Unwatch),
+            Key::Escape if self.page == Page::Settings && self.pane_up() => Some(Msg::Show(Page::Main)),
+            Key::Enter if self.phase == Phase::Idle && self.watching.is_none() && self.page == Page::Main => Some(if self.intent == Intent::Screenshot { Msg::Screenshot } else { Msg::Record }),
             Key::Enter if self.phase == Phase::Recording => Some(Msg::Stop),
             Key::Space if self.phase == Phase::Recording => Some(if self.session.as_ref().is_some_and(|s| s.paused()) { Msg::Resume } else { Msg::Pause }),
             Key::Escape if self.can_hide() && !self.busy() => Some(Msg::Hide),
@@ -923,6 +1230,7 @@ impl App for Recorder {
 
     fn update(&mut self, m: Msg) {
         self.apply(m);
+        self.settle();
         // Keep the tray's icon and menu in step with what just happened.
         let state = TrayState { recording: self.busy(), autostart: self.autostart, replay: if self.replay.is_some() { self.replay_minutes } else { 0 } };
         if state != self.tray_state {
@@ -944,7 +1252,7 @@ impl Recorder {
             Msg::Tray(action) => match action {
                 TrayAction::Screenshot => {
                     if !self.busy() && self.phase != Phase::Saving {
-                        self.shown = true;
+                        self.open_pane();
                         self.phase = Phase::Idle;
                         self.mode = Mode::Area;
                         self.intent = Intent::Screenshot;
@@ -952,7 +1260,7 @@ impl Recorder {
                     }
                 }
                 TrayAction::Show => {
-                    self.shown = true;
+                    self.open_pane();
                     self.apply(Msg::Refresh);
                 }
                 TrayAction::ToggleRecording => match self.phase {
@@ -992,6 +1300,7 @@ impl Recorder {
                 self.replay_on = display;
                 settings::save_replay_on(display);
                 self.keep_replay();
+                self.quiet_until = Some(Instant::now() + Duration::from_secs(3));
                 // Each display chosen says which it is: its number, on it, for a moment.
                 let by = self.scale.max(1.0);
                 let chosen: Vec<(u32, Rect)> = self.displays.iter().filter(|d| display == -1 || d.0 as i32 + 1 == display).map(|d| (d.0 + 1, Rect::new(d.1.0 as f32 / by, d.1.1 as f32 / by, d.1.2 as f32 / by, d.1.3 as f32 / by))).collect();
@@ -1006,7 +1315,7 @@ impl Recorder {
             Msg::SaveReplay => {
                 let Some(replay) = &self.replay else {
                     // Asked for by a key, with the window out of sight: said where it will be seen.
-                    let why = "Background recording is off, so there is nothing to save. It is turned on in NeoCap's window.";
+                    let why = "Background recording is off, so there is nothing to save. It is turned on in NeoCap's pane.";
                     self.replay_note = Some(why.into());
                     if !cfg!(test) {
                         neo_desktop::notify::Notification::new("Nothing to save", why).send();
@@ -1032,6 +1341,9 @@ impl Recorder {
                 Ok(saved) => {
                     let name = saved.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     self.replay_note = Some(format!("Saved the last {} as {name}.", clock(saved.length)));
+                    if self.up {
+                        self.refresh_library();
+                    }
                     // Said by NeoShell, as a recording is; whatever else NeoCap is doing goes on.
                     if !cfg!(test) {
                         neo_desktop::notify::Notification::new("Replay saved", name).reveal(&saved.path).open(&saved.path).send();
@@ -1075,7 +1387,9 @@ impl Recorder {
             Msg::Record => match self.target() {
                 Ok(target) => {
                     self.intent = Intent::Record;
-                    self.home = Some(Point::new(self.frame.x, self.frame.y));
+                    if self.mode == Mode::Area {
+                        self.home = Some(Point::new(self.frame.x, self.frame.y));
+                    }
                     self.subject = match &target {
                         Target::Screen => None,
                         Target::Window(w) => Some(w.frame),
@@ -1088,7 +1402,9 @@ impl Recorder {
             Msg::Screenshot => match self.target() {
                 Ok(target) => {
                     self.intent = Intent::Screenshot;
-                    self.home = Some(Point::new(self.frame.x, self.frame.y));
+                    if self.mode == Mode::Area {
+                        self.home = Some(Point::new(self.frame.x, self.frame.y));
+                    }
                     self.phase = Phase::Shooting(target);
                 }
                 Err(e) => self.phase = Phase::Failed(e),
@@ -1170,31 +1486,32 @@ impl Recorder {
                 if let (Phase::Done(_), Some(e)) = (&self.phase, self.status_after_stop.take()) {
                     self.phase = Phase::Failed(format!("Recording could not resume, so it stopped early: {e}"));
                 }
-                self.shown = true;
                 // A recording that went well is announced the same way a
-                // screenshot is, where NeoShell is there to show it.
-                if let Phase::Done(saved) = self.phase.clone() {
-                    self.announce(saved);
+                // screenshot is, where NeoShell is there to show it; one
+                // that did not is shown in the pane.
+                match self.phase.clone() {
+                    Phase::Done(saved) => self.announce(saved),
+                    _ => self.shown = true,
                 }
             }
             Msg::Hotkey => match self.phase {
                 Phase::Recording => self.stop(),
                 Phase::Starting(_) => {
                     self.phase = Phase::Idle;
-                    self.shown = true;
+                    self.open_pane();
                 }
-                Phase::Saving => {}
+                _ if self.shown && self.leaving.is_none() => self.close_pane(),
+                // The pane can be had while a recording is still being saved.
+                Phase::Saving => self.open_pane(),
                 _ => {
-                    self.shown = !self.shown;
-                    if self.shown {
-                        // The shortcut comes up ready to record the whole
-                        // screen, the usual thing to want from a video. A
-                        // window or an area is one click away.
-                        self.phase = Phase::Idle;
-                        self.mode = Mode::Screen;
-                        self.intent = Intent::Record;
-                        self.apply(Msg::Refresh);
-                    }
+                    // The shortcut comes up ready to record the whole
+                    // screen, the usual thing to want from a video. A
+                    // window or an area is one click away.
+                    self.open_pane();
+                    self.phase = Phase::Idle;
+                    self.mode = Mode::Screen;
+                    self.intent = Intent::Record;
+                    self.apply(Msg::Refresh);
                 }
             },
             // Pressed again while dragging: the same as `S`.
@@ -1298,6 +1615,7 @@ impl Recorder {
                 if matches!(self.phase, Phase::Idle | Phase::Done(_) | Phase::Failed(_)) {
                     let showing_it = self.shown && self.intent == Intent::Screenshot && self.phase == Phase::Idle;
                     self.shown = !showing_it;
+                    self.leaving = None;
                     if self.shown {
                         self.phase = Phase::Idle;
                         self.mode = Mode::Area;
@@ -1328,7 +1646,118 @@ impl Recorder {
                     Some(_) => {}
                 }
             }
-            Msg::Hide => self.shown = false,
+            Msg::Hide => self.close_pane(),
+            Msg::Pressed(id) => {
+                if id == Self::more_key().id() {
+                    self.apply(Msg::PickMore);
+                } else if let Some(action) = self.bound.iter().find(|(_, key)| key.id() == id).map(|(action, _)| *action) {
+                    self.apply(match action {
+                        Action::Open => Msg::Hotkey,
+                        Action::Screenshot => Msg::ScreenshotHotkey,
+                        Action::SaveReplay => Msg::SaveReplay,
+                    });
+                }
+            }
+            Msg::Show(page) => {
+                self.page = page;
+                self.key_note = None;
+                if self.rebinding.take().is_some() {
+                    self.register_keys();
+                }
+            }
+            Msg::Rebind(action) => {
+                self.rebinding = action;
+                self.key_note = None;
+                self.register_keys();
+            }
+            Msg::Captured(k) => self.choose_key(&k),
+            Msg::ResetKeys => {
+                self.rebinding = None;
+                // Each cleared first, so none is refused for what another still has.
+                self.keys = [None, None, None];
+                self.register_keys();
+                for action in Action::ALL {
+                    self.set_keys(action, Some(action.default_keys()));
+                }
+            }
+            Msg::PaneTick => {
+                if self.opened.is_some_and(|since| since.elapsed() >= HOLD + SLIDE) {
+                    self.opened = None;
+                }
+                if self.leaving.is_some_and(|since| since.elapsed() >= SLIDE) {
+                    self.leaving = None;
+                    self.shown = false;
+                }
+            }
+            Msg::Focus(focused) => {
+                let had = std::mem::replace(&mut self.has_focus, focused);
+                // Gone to something else: the pane gets out of its way.
+                if had && !focused && self.up && self.quiet_until.is_none_or(|until| Instant::now() >= until) {
+                    self.shown = false;
+                }
+            }
+            // A click on the dimmed screen puts away what is on top.
+            Msg::Outside => {
+                if self.watching.take().is_none() {
+                    self.close_pane();
+                }
+            }
+            Msg::Library => self.refresh_library(),
+            Msg::Looked(path, bytes, look) => {
+                self.looking.remove(&path);
+                let seen = look.map(|l| (neo::Image::new(library::THUMB.0, library::THUMB.1, l.picture), l.seconds));
+                self.looks.insert(path, (bytes, seen));
+            }
+            Msg::Watch(path) => {
+                if !pane::is_watching(&self.watching, &path) {
+                    // One at a time: the last stops before the next begins.
+                    self.watching = None;
+                    self.watching = Some(Watching::open(path, if self.muted { 0.0 } else { self.volume }));
+                }
+            }
+            Msg::Unwatch => self.watching = None,
+            Msg::Toggle => {
+                if let Some(w) = &mut self.watching {
+                    w.toggle();
+                    w.sync();
+                }
+            }
+            Msg::Seek(to) => {
+                if let Some(w) = &mut self.watching {
+                    w.seek(to as f64);
+                    w.sync();
+                }
+            }
+            Msg::Skip(by) => {
+                if let Some(w) = &mut self.watching {
+                    w.seek((w.position + by).min(w.duration));
+                    w.sync();
+                }
+            }
+            Msg::Volume(v) => {
+                self.volume = v.clamp(0.0, 1.0);
+                self.muted = false;
+                self.apply_volume();
+            }
+            Msg::Mute => {
+                self.muted = !self.muted;
+                self.apply_volume();
+            }
+            Msg::PlayerTick => {
+                if let Some(w) = &mut self.watching {
+                    w.sync();
+                }
+            }
+            Msg::ShowFile(path) => {
+                if !cfg!(test) {
+                    let _ = neo_desktop::fs::reveal(&path);
+                }
+            }
+            Msg::OpenFolder => {
+                if !cfg!(test) {
+                    let _ = neo_desktop::fs::reveal(&self.dir);
+                }
+            }
             Msg::Quit => {
                 self.end_pick();
                 // Finish the file rather than leave a broken one behind.
@@ -1349,14 +1778,14 @@ impl Recorder {
                     // Counted from now.
                     (self.flash_up, self.flash_asked) = (true, Some(Instant::now()));
                 }
-                // The recording bar's own frame is not the area to record.
                 // Where the selection overlay has been put, which is not
                 // always where it was asked to go.
                 if self.overlay && self.phase == Phase::Picking {
                     self.overlay_at = Some(Point::new(g.frame.x, g.frame.y));
                 }
-                // Nor are the overlays that cover the whole screen.
-                if !self.busy() && !self.overlay && !matches!(self.phase, Phase::Flash(_)) {
+                // Only the frame's own place is the area to record: not the
+                // recording bar's, the pane's or an overlay's.
+                if self.framing() && !self.overlay {
                     self.frame = g.frame;
                 }
             }
@@ -1377,9 +1806,6 @@ impl Recorder {
                 self.permitted = capture::permitted();
             }
             Msg::Tick => {}
-            Msg::Glass(on) => {
-                self.desktop.update(neo_desktop::DesktopMsg::Glass(on));
-            }
             Msg::Poll => {
                 self.desktop.poll();
             }
@@ -1404,47 +1830,11 @@ impl Recorder {
             let still = self.still.as_ref().map(|(still, image)| (image.clone(), Rect::new(still.corner.0 - origin.x, still.corner.1 - origin.y, still.width as f32 / scale, still.height as f32 / scale)));
             return Element::new(PickArea { drag: self.drag, still });
         }
-        if self.window_state().bare {
+        if self.framing() {
             return self.frame_view();
         }
-        let body: Element<Msg> = match &self.phase {
-            Phase::Idle => self.chooser(),
-            // Shown as the recording bar instead; see `recording_bar`.
-            Phase::Starting(_) | Phase::Recording | Phase::Shooting(_) | Phase::Picking => Space::fill_y().into(),
-            Phase::Flash(_) => self.flash(),
-            Phase::Saving => status(icons::VIDEO, Tone::Accent, "Saving…".into(), if self.gif { "Making the GIF. Long recordings take a while.".into() } else { String::new() }, row()),
-            Phase::Done(saved) => {
-                let name = saved.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let dir = saved.path.parent().map(|d| d.display().to_string()).unwrap_or_default();
-                // A screenshot has no length.
-                let picture = saved.length.is_zero();
-                let clipboard = match &self.copied {
-                    Some(Ok(())) => " · copied to the clipboard".to_string(),
-                    Some(Err(e)) => format!(" · not copied to the clipboard: {e}"),
-                    None => String::new(),
-                };
-                let detail = if picture { format!("{} · saved in {dir}{clipboard}", human_size(saved.bytes)) } else { format!("{} · {} · saved in {dir}", clock(saved.length), human_size(saved.bytes)) };
-                status(
-                    icons::CIRCLE_CHECK,
-                    Tone::Good,
-                    name,
-                    detail,
-                    row().spacing(10.0).push(button(if picture { "Open" } else { "Play" }).on_press(Msg::Open)).push(button("Show in folder").on_press(Msg::Reveal)).push(Button::new(text("Done").role(TextRole::Strong)).kind(ButtonKind::Accent).on_press(Msg::Reset)),
-                )
-            }
-            Phase::Failed(e) => status(icons::TRIANGLE_ALERT, Tone::Warn, "That didn't work".into(), e.clone(), row().push(button("Back").on_press(Msg::Reset))),
-        };
-        column().width(Length::Fill).height(Length::Fill).padding([0.0, 16.0, 16.0, 16.0]).push(body).into()
+        self.overlay_view()
     }
-}
-
-/// A centred message with an icon and actions, for every state but choosing.
-fn status(glyph: neo::theme::Icon, tone: Tone, title: String, detail: String, actions: Row<Msg>) -> Element<Msg> {
-    let mut col = column().spacing(10.0).align(Align::Center).push(icon(glyph).size(40.0).tone(tone)).push(text(title).role(TextRole::Title).align(Align::Center));
-    if !detail.is_empty() {
-        col = col.push(container(text(detail).role(TextRole::Caption).tone(Tone::Muted).align(Align::Center)).max_width(380.0));
-    }
-    container(col.push(Space::new(0.0, 6.0)).push(actions)).width(Length::Fill).height(Length::Fill).center().into()
 }
 
 fn mode_switch(mode: Mode) -> Element<Msg> {
@@ -1452,163 +1842,6 @@ fn mode_switch(mode: Mode) -> Element<Msg> {
 }
 
 impl Recorder {
-    fn shortcut_hint(&self) -> String {
-        let hint = self.shortcut_hint_alone();
-        // And what does the recording, where there is a choice of it.
-        match capture::how_recorded() {
-            Some(how) if hint.is_empty() => how,
-            Some(how) => format!("{hint} {how}"),
-            None => hint,
-        }
-    }
-
-    fn shortcut_hint_alone(&self) -> String {
-        match &self.hotkey_error {
-            None if self.hotkeys.is_some() && capture::can_pick() => format!("{SHORTCUT} records the screen. {SHOT_SHORTCUT} takes a screenshot: drag out an area, or press S for this window."),
-            None if self.hotkeys.is_some() => format!("{SHORTCUT} records the screen; {SHOT_SHORTCUT} takes a screenshot."),
-            Some(e) => format!("The {SHORTCUT} shortcut is unavailable: {e}"),
-            None => String::new(),
-        }
-    }
-
-    fn chooser(&self) -> Element<Msg> {
-        let detail: Element<Msg> = match self.mode {
-            Mode::Window => self.window_list(),
-            _ => {
-                let col = column()
-                    .spacing(10.0)
-                    .align(Align::Center)
-                    .push(icon(icons::MONITOR).size(40.0).tone(Tone::Accent))
-                    .push(text("Everything on your main display").role(TextRole::Strong))
-                    .push(text("A small bar with Pause and Stop stays on screen while recording.").role(TextRole::Caption).tone(Tone::Muted).align(Align::Center));
-                container(col).width(Length::Fill).height(Length::Fill).center().into()
-            }
-        };
-        let mut col = column().spacing(14.0).width(Length::Fill).height(Length::Fill);
-        if !self.permitted {
-            col = col.push(
-                container(row().spacing(10.0).align(Align::Center).width(Length::Fill).push(container(notice(Tone::Warn, "This app is not allowed to record the screen yet.")).width(Length::Fill)).push(button("Allow…").on_press(Msg::AskPermission)))
-                    .surface(Surface::Well)
-                    .padding([14.0, 10.0])
-                    .width(Length::Fill),
-            );
-        }
-        // The list of windows takes what room there is; the screen's picture
-        // only what it needs, and the options scroll below whichever it is.
-        let room = if self.mode == Mode::Window { Length::Fill } else { Length::Fixed(150.0) };
-        col = col.push(container(mode_switch(self.mode)).width(Length::Fill).align_x(Align::Center)).push(container(detail).surface(Surface::Well).width(Length::Fill).height(room));
-        let option = |title: &str, note: String, on: bool, f: fn(bool) -> Msg| -> Element<Msg> {
-            let mut label = column().spacing(1.0).width(Length::Fill).push(text(title));
-            if !note.is_empty() {
-                label = label.push(text(note).role(TextRole::Caption).tone(Tone::Muted));
-            }
-            row().spacing(12.0).align(Align::Center).width(Length::Fill).push(label).push(toggle(on, f)).into()
-        };
-        let mut options = column().spacing(10.0).width(Length::Fill);
-        if capture::MICROPHONE {
-            let note = if self.gif { "GIFs have no sound." } else { "Sound from the default input." };
-            options = options.push(option("Record microphone", note.into(), self.microphone && !self.gif, Msg::Microphone));
-        }
-        if capture::SYSTEM_SOUND {
-            let note = if self.gif { "GIFs have no sound." } else { "Whatever is playing: a game, a video, a call." };
-            options = options.push(option("Record computer sound", note.into(), self.system_sound && !self.gif, Msg::SystemSound));
-        }
-        options = options.push(option("Launch at startup", format!("Starts in the tray, so {SHORTCUT} is always ready."), self.autostart, Msg::Autostart));
-        if capture::can_replay() {
-            let minutes = |n: u32| if n == 1 { "minute".to_owned() } else { format!("{n} minutes") };
-            let note = match (&self.replay_note, self.replay_minutes) {
-                (Some(note), _) => note.clone(),
-                (None, 0) => "Records the screen all the time and keeps only the last few minutes, to save when something has just happened.".into(),
-                (None, n) if self.replay.is_some() && self.replay_key_taken => format!("The last {} is kept ready. Another program has {REPLAY_SHORTCUT}, so Save now saves it.", minutes(n)),
-                (None, n) if self.replay.is_some() => format!("The last {} is kept ready. {REPLAY_SHORTCUT} saves it.", minutes(n)),
-                (None, _) => "Starting…".into(),
-            };
-            let chosen = capture::REPLAY_MINUTES.iter().position(|m| *m == self.replay_minutes).map_or(0, |i| i + 1);
-            let choose = segmented(["Off", "1 min", "5", "10", "20"], Some(chosen), |i| Msg::ReplayMinutes(if i == 0 { 0 } else { capture::REPLAY_MINUTES[(i - 1).min(3)] }));
-            let mut line = row().spacing(10.0).align(Align::Center).width(Length::Fill).push(choose).push(Space::fill_x());
-            if self.replay.is_some() {
-                line = line.push(Button::new(text("Save now").role(TextRole::Caption)).kind(ButtonKind::Ghost).padding([10.0, 5.0]).on_press(Msg::SaveReplay));
-            }
-            let mut kept = column().spacing(6.0).width(Length::Fill).push(column().spacing(1.0).width(Length::Fill).push(text("Background recording")).push(text(note).role(TextRole::Caption).tone(Tone::Muted).width(Length::Fill))).push(line);
-            // Which display, where there is more than one: one of them, or each as a movie of its own.
-            if self.replay_minutes > 0 && self.displays.len() > 1 {
-                let many = self.displays.len();
-                let names: Vec<String> = (1..=many).map(|n| format!("Display {n}")).chain(std::iter::once(if many == 2 { "Both".to_owned() } else { "All".to_owned() })).collect();
-                // Never chosen: the one being kept, which is the one NeoCap is on.
-                let chosen = match self.replay_on {
-                    -1 => Some(many),
-                    n if n > 0 => Some((n as usize - 1).min(many - 1)),
-                    _ => None,
-                };
-                kept = kept.push(segmented(names, chosen, move |i| Msg::ReplayOn(if i >= many { -1 } else { i as i32 + 1 })));
-            }
-            // Its own sounds, apart from a recording's.
-            if self.replay_minutes > 0 {
-                let sound = |label: &str, on: bool, f: fn(bool) -> Msg| row().spacing(12.0).align(Align::Center).width(Length::Fill).push(text(label).role(TextRole::Caption).width(Length::Fill)).push(toggle(on, f));
-                if capture::SYSTEM_SOUND {
-                    kept = kept.push(sound("Keeps computer sound", self.replay_system_sound, Msg::ReplaySystemSound));
-                }
-                if capture::MICROPHONE {
-                    kept = kept.push(sound("Keeps the microphone", self.replay_microphone, Msg::ReplayMicrophone));
-                }
-            }
-            options = options.push(kept);
-        }
-        options = options.push(option("Save as GIF", format!("{} frames a second, up to {} pixels wide.", media::GIF_FPS, media::GIF_MAX_WIDTH), self.gif, Msg::Gif));
-        // The Recorder has no menu bar to put a Settings entry in, so its
-        // glass switch lives with its other options.
-        let glass_note = if self.desktop.appearance.glass.enabled { "Translucent, like other Neo windows." } else { "Glass windows are off in Settings." };
-        options = options.push(option("Glass window", glass_note.into(), self.desktop.prefs.glass, Msg::Glass));
-        if cfg!(target_os = "macos") {
-            options = options.push(option("Show mouse clicks", String::new(), self.show_clicks, Msg::ShowClicks));
-        }
-        // Room on the right for the scroll bar, clear of the switches.
-        col = col.push(scrollable(options.padding([0.0, 14.0, 0.0, 0.0])).height(Length::Fill));
-        let ready = self.mode != Mode::Window || self.selected.is_some_and(|id| self.windows.iter().any(|w| w.id == id));
-        col.push(
-            row()
-                .spacing(12.0)
-                .align(Align::Center)
-                .width(Length::Fill)
-                .push(text(self.shortcut_hint()).role(TextRole::Caption).tone(Tone::Muted).width(Length::Fill))
-                .push(self.secondary_button(ready))
-                .push(self.primary_button(ready)),
-        )
-        .into()
-    }
-
-    fn window_list(&self) -> Element<Msg> {
-        if self.windows.is_empty() {
-            let why = if cfg!(all(unix, not(target_os = "macos"))) { "Listing windows needs an X11 session with wmctrl installed. Use Area to frame a window instead." } else { "No windows are open." };
-            let col = column().spacing(10.0).align(Align::Center).push(icon(icons::APP_WINDOW).size(36.0).tone(Tone::Faint)).push(container(text(why).tone(Tone::Muted).align(Align::Center)).max_width(320.0)).push(button("Look again").on_press(Msg::Refresh));
-            return container(col).width(Length::Fill).height(Length::Fill).center().into();
-        }
-        let mut list = column().spacing(1.0).width(Length::Fill).padding(6.0);
-        for w in &self.windows {
-            let (name, sub) = match (w.app.is_empty(), w.title.is_empty()) {
-                (false, false) => (w.app.clone(), w.title.clone()),
-                (false, true) => (w.app.clone(), String::new()),
-                _ => (w.title.clone(), String::new()),
-            };
-            let mut label = column().spacing(1.0).width(Length::Fill).push(text(name).role(TextRole::Strong).no_wrap());
-            if !sub.is_empty() {
-                label = label.push(text(sub).role(TextRole::Caption).tone(Tone::Muted).no_wrap());
-            }
-            let content = row()
-                .spacing(10.0)
-                .align(Align::Center)
-                .width(Length::Fill)
-                .push(match self.window_icons.borrow_mut().entry(w.pid).or_insert_with(|| capture::program_of(w.pid).and_then(|program| neo_desktop::icons::of_file(&program, 40))) {
-                    Some(image) => Element::from(picture(image).width(20.0).height(20.0)),
-                    None => icon(icons::APP_WINDOW).size(17.0).tone(Tone::Muted).into(),
-                })
-                .push(label)
-                .push(text(format!("{} × {}", w.frame.w.round(), w.frame.h.round())).mono().role(TextRole::Caption).tone(Tone::Faint));
-            list = list.push(Button::new(content).kind(ButtonKind::Ghost).selected(self.selected == Some(w.id)).padding([10.0, 7.0]).width(Length::Fill).align_x(Align::Start).on_press(Msg::Select(w.id)));
-        }
-        scrollable(list).height(Length::Fill).into()
-    }
-
     /// Area mode: the whole window is the frame, with its controls floating
     /// inside. The window hides while recording, so they are never captured.
     fn frame_view(&self) -> Element<Msg> {
@@ -1845,7 +2078,7 @@ fn choose<'w>(windows: &'w [WindowInfo], choice: Choice) -> Result<&'w WindowInf
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(i) = args.iter().position(|a| a == "--snapshot") {
-        snapshots(PathBuf::from(args.get(i + 1).cloned().unwrap_or_else(|| "target/snapshots".into())));
+        snapshots(PathBuf::from(args.get(i + 1).cloned().unwrap_or_else(|| "target/snapshots".into())), args.get(i + 2).map(PathBuf::from));
         return;
     }
     let value = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1));
@@ -1941,6 +2174,7 @@ fn main() {
     app.system_sound = settings::system_sound();
     (app.replay_system_sound, app.replay_microphone) = settings::replay_sounds();
     app.displays = capture::displays();
+    app.keys = capture_keys::load();
     if settings::installed() {
         app.apply_autostart();
     }
@@ -1962,31 +2196,60 @@ fn main() {
     }
 }
 
-fn snapshots(dir: PathBuf) {
+fn snapshots(dir: PathBuf, recordings: Option<PathBuf>) {
     use neo::testing::Harness;
     std::fs::create_dir_all(&dir).expect("create snapshot dir");
-    let shots: [(&str, Mode, Size, neo_desktop::SchemePref); 4] = [
-        ("recorder-screen", Mode::Screen, POPUP, neo_desktop::SchemePref::Light),
-        ("recorder-window", Mode::Window, POPUP, neo_desktop::SchemePref::Dark),
-        ("recorder-area", Mode::Area, FRAME, neo_desktop::SchemePref::Dark),
-        ("recorder-done", Mode::Screen, POPUP, neo_desktop::SchemePref::Light),
+    let screen = Size::new(1920.0, 1080.0);
+    let shots: [(&str, Size, neo_desktop::SchemePref); 6] = [
+        ("recorder-pane", screen, neo_desktop::SchemePref::Dark),
+        ("recorder-window", screen, neo_desktop::SchemePref::Light),
+        ("recorder-settings", screen, neo_desktop::SchemePref::Dark),
+        ("recorder-player", screen, neo_desktop::SchemePref::Dark),
+        ("recorder-area", FRAME, neo_desktop::SchemePref::Dark),
+        ("recorder-done", screen, neo_desktop::SchemePref::Light),
     ];
-    for (name, mode, size, scheme) in shots {
+    for (name, size, scheme) in shots {
         let mut app = Recorder::new(false);
         app.desktop.appearance.scheme = scheme;
-        app.mode = mode;
+        app.desktop.appearance.reduce_motion = true;
         app.frame = Rect::new(200.0, 160.0, size.w, size.h);
         app.selected = app.windows.first().map(|w| w.id);
-        if name == "recorder-screen" {
-            // With the background recording on, and its own sounds.
-            (app.replay_minutes, app.replay_system_sound) = (5, true);
-            // Two displays, to choose between: the most there is to fit.
-            app.displays = vec![(0, (0, 0, 2560, 1440)), (1, (2560, 0, 2560, 1440))];
+        // With the background recording on, and two displays to choose between.
+        (app.replay_minutes, app.replay_system_sound) = (5, true);
+        app.displays = vec![(0, (0, 0, 2560, 1440)), (1, (2560, 0, 2560, 1440))];
+        // The recordings in the folder given, looked into here and now.
+        if let Some(recordings) = &recordings {
+            app.dir = recordings.clone();
         }
-        if name == "recorder-done" {
-            app.phase = Phase::Done(Saved { path: recordings_dir().join(format!("Neo Recording 2026-10-04 at 14.32.05.{}", capture::EXTENSION)), bytes: 4_812_000, length: Duration::from_secs(83) });
+        app.refresh_library();
+        for clip in app.clips.clone() {
+            let look = library::look(&clip.path);
+            app.update(Msg::Looked(clip.path, clip.bytes, look));
+        }
+        match name {
+            "recorder-window" => app.mode = Mode::Window,
+            "recorder-area" => app.mode = Mode::Area,
+            "recorder-settings" => app.page = Page::Settings,
+            "recorder-player" => {
+                if let Some(clip) = app.clips.first().cloned() {
+                    app.muted = true;
+                    app.update(Msg::Watch(clip.path));
+                }
+            }
+            "recorder-done" => app.phase = Phase::Done(Saved { path: recordings_dir().join(format!("Neo Recording 2026-10-04 at 14.32.05.{}", capture::EXTENSION)), bytes: 4_812_000, length: Duration::from_secs(83) }),
+            _ => {}
         }
         let mut h = Harness::new(app, size).expect("GPU");
+        if name == "recorder-player" {
+            // Play for a moment, and say how it went.
+            for _ in 0..60 {
+                std::thread::sleep(Duration::from_millis(25));
+                h.app_mut().update(Msg::PlayerTick);
+            }
+            if let Some(w) = &h.app().watching {
+                println!("played to {:.2} of {:.2}, playing {}, frame {:?}, error {:?}", w.position, w.duration, w.playing, w.frame.as_ref().map(|f| (f.width(), f.height())), w.error);
+            }
+        }
         let path = dir.join(format!("{name}.png"));
         h.save_png(&path, 1.0).expect("write png");
         println!("wrote {}", path.display());
@@ -2040,14 +2303,23 @@ mod tests {
     #[test]
     fn the_window_changes_shape_with_the_state() {
         let mut r = recorder();
-        let idle = r.window_state();
-        assert!(idle.visible && !idle.always_on_top && !idle.bare && !idle.hidden_from_capture);
-        assert_eq!(idle.size, Some(POPUP));
+        r.update(Msg::Geometry(geometry(Rect::new(100.0, 50.0, 600.0, 400.0))));
+        let pane = r.window_state();
+        assert!(pane.visible && pane.bare && pane.always_on_top && pane.hidden_from_capture, "the pane is over everything and in no recording");
+        assert_eq!((pane.position, pane.size), (Some(Point::new(0.0, 0.0)), Some(Size::new(1512.0, 982.0))), "a window over the whole display");
+        assert_eq!(r.frame, Rect::ZERO, "the pane's window is not the area to record");
         r.update(Msg::Mode(Mode::Area));
-        assert!(r.window_state().bare && r.window_state().always_on_top, "the area frame floats over what it frames");
-        assert_eq!(r.window_state().size, Some(FRAME));
-        r.phase = Phase::Saving;
-        assert!(!r.window_state().bare);
+        let frame = r.window_state();
+        assert!(frame.bare && frame.always_on_top && !frame.hidden_from_capture, "the area frame floats over what it frames");
+        assert_eq!(frame.size, Some(FRAME));
+        assert_eq!(frame.position, Some(Point::new(376.0, 231.0)), "in the middle of the screen");
+        // Dragged elsewhere, it is not pulled back; and it comes up there again.
+        r.update(Msg::Geometry(geometry(Rect::new(40.0, 30.0, 760.0, 520.0))));
+        assert_eq!(r.window_state().position, frame.position, "the window is not moved while it is being dragged");
+        r.update(Msg::Mode(Mode::Screen));
+        assert_eq!(r.window_state().size, Some(Size::new(1512.0, 982.0)), "and back to the pane");
+        r.update(Msg::Mode(Mode::Area));
+        assert_eq!(r.window_state().position, Some(Point::new(40.0, 30.0)));
     }
 
     #[test]
@@ -2079,8 +2351,7 @@ mod tests {
         r.update(Msg::Hotkey);
         assert!(!r.window_state().visible, "pressed while showing: hide");
         r.update(Msg::Hotkey);
-        let s = r.window_state();
-        assert!(s.visible && !s.bare && r.mode == Mode::Screen, "pressed while hidden: show the window, set to the whole screen");
+        assert!(r.window_state().visible && r.pane_up() && r.mode == Mode::Screen, "pressed while hidden: the pane comes out, set to the whole screen");
         // Whatever was chosen last time, the shortcut starts from the screen.
         r.update(Msg::Mode(Mode::Area));
         r.update(Msg::Hotkey);
@@ -2169,8 +2440,7 @@ mod tests {
             r.shown = false;
             r.update(Msg::ScreenshotHotkey);
             r.update(again);
-            let s = r.window_state();
-            assert!(s.visible && !s.bare, "the whole window, not the frame");
+            assert!(r.window_state().visible && r.pane_up(), "the pane, not the frame");
             assert_eq!((r.phase.clone(), r.mode, r.intent), (Phase::Idle, Mode::Screen, Intent::Screenshot));
             // Enter there takes a screenshot, not a recording.
             let enter = KeyEvent { key: Key::Enter, pressed: true, repeat: false, modifiers: Default::default(), text: None };
@@ -2259,6 +2529,7 @@ mod tests {
         assert_eq!(r.phase, Phase::Done(saved));
         // A recording has a length, and goes straight to its window.
         let mut r = recorder();
+        r.shown = false;
         r.desktop.appearance.reduce_motion = false;
         r.update(Msg::Geometry(geometry(Rect::new(100.0, 50.0, 600.0, 400.0))));
         let film = Saved { path: "/tmp/film.mov".into(), bytes: 10, length: Duration::from_secs(3) };
@@ -2391,7 +2662,7 @@ mod tests {
         r.update(Msg::PickDrop);
         assert_eq!(r.phase, Phase::Shooting(Target::Area(Rect::new(100.0, 75.0, 200.0, 150.0))));
         assert!(!r.window_state().visible, "the overlay is gone before the picture is taken");
-        assert_eq!(r.frame, Rect::new(100.0, 100.0, 400.0, 300.0), "the overlay's size is not taken for the frame's");
+        assert_eq!(r.frame, Rect::ZERO, "the overlay's size is not taken for the frame's");
         // The picture arrives like any other screenshot.
         let saved = Saved { path: "/tmp/shot.png".into(), bytes: 10, length: Duration::ZERO };
         r.update(Msg::Finished(Ok(saved.clone())));
@@ -2408,7 +2679,7 @@ mod tests {
         r.update(Msg::PickDrag(Point::new(100.0, 50.0), Point::new(300.0, 200.0)));
         r.update(Msg::PickDrop);
         assert_eq!(r.phase, Phase::Shooting(Target::Area(Rect::new(100.0, 113.0, 200.0, 150.0))), "what was dragged over, not a strip above it");
-        assert_eq!(r.frame, Rect::new(100.0, 100.0, 400.0, 300.0), "and the overlay's frame is still not taken for the window's");
+        assert_eq!(r.frame, Rect::ZERO, "and the overlay's frame is still not taken for the window's");
         // The next time starts afresh, in case the screen has changed.
         r.update(Msg::Finished(Err("no picture".into())));
         r.shown = false;
@@ -2437,8 +2708,7 @@ mod tests {
         r.update(Msg::PickDrag(Point::new(50.0, 50.0), Point::new(200.0, 200.0)));
         r.update(Msg::PickMore);
         assert_eq!((r.phase.clone(), r.mode, r.intent), (Phase::Idle, Mode::Screen, Intent::Screenshot));
-        let s = r.window_state();
-        assert!(s.visible && !s.bare && r.drag.is_none(), "the ordinary window, not the overlay");
+        assert!(r.window_state().visible && r.pane_up() && r.drag.is_none(), "the pane, not the overlay");
         // A drop that arrives late does nothing.
         r.update(Msg::PickDrop);
         assert_eq!(r.phase, Phase::Idle);
@@ -2485,8 +2755,202 @@ mod tests {
         let mut r = recorder();
         r.shown = false;
         r.update(Msg::Hotkey);
-        let s = r.window_state();
-        assert!(s.visible && !s.bare && r.mode == Mode::Screen && r.intent == Intent::Record);
+        assert!(r.window_state().visible && r.pane_up() && r.mode == Mode::Screen && r.intent == Intent::Record);
+    }
+
+    fn press(key: Key, ctrl: bool, alt: bool) -> KeyEvent {
+        KeyEvent { key, pressed: true, repeat: false, modifiers: neo::Modifiers { ctrl, alt, shift: false, logo: false }, text: None }
+    }
+
+    #[test]
+    fn shortcuts_are_chosen_by_pressing_them() {
+        let mut r = recorder();
+        r.update(Msg::Show(Page::Settings));
+        r.update(Msg::Rebind(Some(Action::SaveReplay)));
+        // Ctrl on its own is only the beginning; a letter alone is typing.
+        r.update(Msg::Captured(press(Key::Other, true, false)));
+        assert!(r.rebinding.is_some() && r.key_note.is_none());
+        r.update(Msg::Captured(press(Key::Character("k".into()), false, false)));
+        assert!(r.rebinding.is_some() && r.key_note.as_deref().is_some_and(|n| n.contains("Hold")), "{:?}", r.key_note);
+        // The keys of another action are not given to two.
+        let taken = Action::Open.default_keys();
+        r.update(Msg::Captured(KeyEvent { modifiers: neo::Modifiers { ctrl: taken.ctrl, alt: taken.alt, shift: taken.shift, logo: taken.logo }, ..press(Key::Character("r".into()), false, false) }));
+        assert!(r.rebinding.is_some() && r.key_note.as_deref().is_some_and(|n| n.contains("already")), "{:?}", r.key_note);
+        r.update(Msg::Captured(press(Key::F(10), false, true)));
+        assert_eq!(r.keys[Action::SaveReplay.index()].as_ref().map(Combo::written), Some("Alt+F10".into()));
+        assert!(r.rebinding.is_none() && r.key_note.is_none());
+        // Esc keeps what there was, and the page stays; Delete turns it off.
+        r.update(Msg::Rebind(Some(Action::SaveReplay)));
+        r.update(Msg::Captured(press(Key::Escape, false, false)));
+        assert!(r.rebinding.is_none() && r.keys[Action::SaveReplay.index()].is_some() && r.page == Page::Settings);
+        r.update(Msg::Rebind(Some(Action::SaveReplay)));
+        r.update(Msg::Captured(press(Key::Delete, false, false)));
+        assert!(r.keys[Action::SaveReplay.index()].is_none() && r.key_name(Action::SaveReplay).is_none());
+        r.update(Msg::ResetKeys);
+        assert_eq!(r.keys, Action::ALL.map(|a| Some(a.default_keys())));
+        // Put away part way through choosing, nothing is left waiting for keys.
+        r.update(Msg::Rebind(Some(Action::Open)));
+        r.update(Msg::Hide);
+        assert!(r.rebinding.is_none() && r.page == Page::Main);
+    }
+
+    #[test]
+    fn while_choosing_the_keys_go_to_the_choice_and_not_to_the_pane() {
+        let mut r = recorder();
+        r.desktop.appearance.reduce_motion = true;
+        r.update(Msg::Show(Page::Settings));
+        r.update(Msg::Rebind(Some(Action::Screenshot)));
+        let mut h = neo::testing::Harness::new(r, Size::new(1280.0, 800.0)).expect("a GPU adapter is required for these tests");
+        let _ = h.render(1.0);
+        // Esc would close the settings, and here only leaves off choosing.
+        h.key(Key::Escape, Default::default());
+        assert!(h.app().rebinding.is_none() && h.app().page == Page::Settings && h.app().shown);
+        h.key(Key::Escape, Default::default());
+        assert_eq!(h.app().page, Page::Main, "and then it does");
+        h.app_mut().update(Msg::Show(Page::Settings));
+        h.app_mut().update(Msg::Rebind(Some(Action::Screenshot)));
+        let _ = h.render(1.0);
+        h.key(Key::F(8), Default::default());
+        assert_eq!(h.app().keys[Action::Screenshot.index()].as_ref().map(Combo::written), Some("F8".into()));
+    }
+
+    #[test]
+    fn the_pane_goes_when_something_else_is_turned_to() {
+        let mut r = recorder();
+        r.update(Msg::Focus(true));
+        r.update(Msg::Focus(false));
+        assert!(!r.window_state().visible);
+        // Never having had the keyboard, it is not lost.
+        let mut r = recorder();
+        r.update(Msg::Focus(false));
+        assert!(r.window_state().visible);
+        // The frame and the recording bar stay whatever is turned to.
+        let mut r = recorder();
+        r.update(Msg::Mode(Mode::Area));
+        r.update(Msg::Focus(true));
+        r.update(Msg::Focus(false));
+        assert!(r.window_state().visible);
+        // While the displays are being numbered, the pane stays.
+        let mut r = recorder();
+        r.update(Msg::Focus(true));
+        r.quiet_until = Some(Instant::now() + Duration::from_secs(30));
+        r.update(Msg::Focus(false));
+        assert!(r.window_state().visible);
+    }
+
+    #[test]
+    fn a_shortcut_pressed_does_what_it_is_bound_to() {
+        let mut r = recorder();
+        r.shown = false;
+        r.bound = Action::ALL.into_iter().map(|a| (a, hotkeys::bound(&a.default_keys()).unwrap())).collect();
+        let id = |a: Action| hotkeys::bound(&a.default_keys()).unwrap().id();
+        // Saving the last minutes shows nothing, whatever there is to save.
+        r.update(Msg::Pressed(id(Action::SaveReplay)));
+        assert!(r.replay_note.as_deref().is_some_and(|n| n.contains("nothing to save")) && !r.window_state().visible, "{:?}", r.replay_note);
+        r.update(Msg::Pressed(id(Action::Open)));
+        assert!(r.pane_up());
+        r.update(Msg::Pressed(id(Action::Open)));
+        assert!(!r.shown);
+        // A number that is nobody's does nothing.
+        r.update(Msg::Pressed(1));
+        assert!(!r.shown && r.phase == Phase::Idle);
+    }
+
+    #[test]
+    fn the_pane_slides_out_and_away_again() {
+        let mut r = recorder();
+        // Out already, as far as it knows.
+        r.update(Msg::Refresh);
+        r.opened = Some(Instant::now());
+        assert_eq!(r.out(), 0.0, "held off the screen while the window is put up");
+        r.opened = Some(Instant::now() - HOLD - SLIDE / 2);
+        let half = r.out();
+        assert!(half > 0.5 && half < 1.0, "eased, so most of the way by half time: {half}");
+        r.update(Msg::PaneTick);
+        assert!(r.opened.is_some(), "still on its way");
+        r.opened = Some(Instant::now() - HOLD - SLIDE);
+        r.update(Msg::PaneTick);
+        assert!(r.opened.is_none() && r.out() == 1.0);
+        r.leaving = Some(Instant::now() - SLIDE / 2);
+        assert!(r.out() > 0.0 && r.out() < 0.5);
+        r.update(Msg::PaneTick);
+        assert!(r.shown && r.window_state().visible, "the window stays until the pane is gone");
+        r.leaving = Some(Instant::now() - SLIDE);
+        r.update(Msg::PaneTick);
+        assert!(!r.shown && !r.window_state().visible);
+        // The shortcut, pressed while it is going, brings it back.
+        let mut r = recorder();
+        r.update(Msg::Refresh);
+        r.leaving = Some(Instant::now());
+        r.update(Msg::Hotkey);
+        assert!(r.shown && r.leaving.is_none());
+    }
+
+    #[test]
+    fn clicking_the_dimmed_screen_closes_what_is_on_top() {
+        let mut r = recorder();
+        // Where the pane comes to rest, not part way out.
+        r.desktop.appearance.reduce_motion = true;
+        let mut h = neo::testing::Harness::new(r, Size::new(1280.0, 800.0)).expect("a GPU adapter is required for these tests");
+        let px = h.render(1.0);
+        let at = |x: usize, y: usize| [px[(y * 1280 + x) * 4], px[(y * 1280 + x) * 4 + 1], px[(y * 1280 + x) * 4 + 2], px[(y * 1280 + x) * 4 + 3]];
+        assert_eq!(at(10, 400)[3], 255, "the pane is solid: {:?}", at(10, 400));
+        assert!(at(900, 400)[3] > 60 && at(900, 400)[3] < 180, "and the rest is dimmed: {:?}", at(900, 400));
+        // A click inside the pane, on nothing in particular, is not one beside it.
+        h.click(Point::new(410.0, 5.0));
+        assert!(h.app().shown);
+        h.click(Point::new(900.0, 400.0));
+        assert!(!h.app().shown);
+    }
+
+    #[test]
+    fn a_recording_is_watched_in_the_pane_and_put_away_with_it() {
+        let dir = std::env::temp_dir().join(format!("neo-cap-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Neo Replay 2026-11-28 at 19.17.47.mp4");
+        // No sound in it: a test makes no noise.
+        let made = neo_desktop::command(neo_desktop::fs::tool("ffmpeg")).args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=8:size=320x180:rate=24", "-pix_fmt", "yuv420p"]).arg(&path).status().is_ok_and(|s| s.success());
+        if !made {
+            return;
+        }
+        let mut r = recorder();
+        r.dir = dir.clone();
+        r.shown = false;
+        r.update(Msg::Hotkey);
+        assert_eq!(r.clips.iter().map(|c| c.path.clone()).collect::<Vec<_>>(), [path.clone()], "listed as the pane comes out");
+        r.update(Msg::Watch(path.clone()));
+        let w = r.watching.as_ref().expect("a player");
+        assert!(w.playing && w.error.is_none() && (w.duration - 8.0).abs() < 0.5, "{} {:?}", w.duration, w.error);
+        r.update(Msg::Skip(SKIP_BY));
+        assert!(r.watching.as_ref().unwrap().position >= SKIP_BY);
+        r.update(Msg::Toggle);
+        assert!(!r.watching.as_ref().unwrap().playing);
+        // Esc puts the player away first, then the pane.
+        let escape = press(Key::Escape, false, false);
+        assert!(matches!(r.on_key(&escape), Some(Msg::Unwatch)));
+        r.update(Msg::Outside);
+        assert!(r.watching.is_none() && r.shown, "a click beside it does the same");
+        r.update(Msg::Watch(path.clone()));
+        r.update(Msg::Hotkey);
+        assert!(r.watching.is_none() && !r.shown, "nothing plays on out of sight");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    const SKIP_BY: f64 = pane::SKIP;
+
+    #[test]
+    fn stopping_a_recording_brings_nothing_up_over_the_screen_unless_it_failed() {
+        let mut r = recorder();
+        r.shown = false;
+        r.phase = Phase::Saving;
+        r.update(Msg::Finished(Err("the disk is full".into())));
+        assert!(r.window_state().visible && matches!(r.phase, Phase::Failed(_)), "a failure is shown");
+        // With the pane already out, a recording saved joins its list and it stays.
+        let mut r = recorder();
+        r.phase = Phase::Saving;
+        r.update(Msg::Finished(Ok(Saved { path: "/tmp/film.mp4".into(), bytes: 10, length: Duration::from_secs(3) })));
+        assert!(r.window_state().visible && r.phase == Phase::Idle);
     }
 
     #[test]

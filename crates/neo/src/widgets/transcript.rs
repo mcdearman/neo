@@ -200,6 +200,8 @@ struct PromptState {
     dragging: bool,
     /// When it was last clicked, for telling a second click from a first.
     clicked: Option<std::time::Instant>,
+    /// The last focus serial seen: see [`Prompt::focus`].
+    focus: u64,
 }
 
 /// A place to write the next thing to say: see [`prompt`].
@@ -215,6 +217,7 @@ pub struct Prompt<M> {
     laid: Vec<(TextLayout, f32)>,
     hint: Option<TextLayout>,
     line_h: f32,
+    focus: u64,
 }
 
 /// A few lines to write in, as prose: wrapped to the width, growing with
@@ -223,7 +226,7 @@ pub struct Prompt<M> {
 /// app keeps: `on_edit` is told each change to make to it with
 /// `Document::apply`, and after sending the app starts a new one.
 pub fn prompt<M: Clone + 'static>(doc: &Document, on_edit: impl Fn(Action) -> M + 'static) -> Prompt<M> {
-    Prompt { lines: doc.lines().to_vec(), cursor: doc.cursor(), selection: doc.selection(), on_edit: Box::new(on_edit), on_submit: None, placeholder: String::new(), most: 8, laid: vec![], hint: None, line_h: 20.0 }
+    Prompt { lines: doc.lines().to_vec(), cursor: doc.cursor(), selection: doc.selection(), on_edit: Box::new(on_edit), on_submit: None, placeholder: String::new(), most: 8, laid: vec![], hint: None, line_h: 20.0, focus: 0 }
 }
 
 /// The byte a character of a line begins at.
@@ -247,6 +250,13 @@ impl<M> Prompt<M> {
     /// How many lines it grows to before it scrolls: eight, to begin with.
     pub fn max_lines(mut self, most: usize) -> Self {
         self.most = most.max(1);
+        self
+    }
+
+    /// Takes the keyboard whenever `serial` changes, as the text editor's
+    /// own `focus` does: the app raises it to put the caret here.
+    pub fn focus(mut self, serial: u64) -> Self {
+        self.focus = serial;
         self
     }
 
@@ -322,6 +332,9 @@ impl<M: Clone + 'static> Widget<M> for Prompt<M> {
         let most = (self.written_height() - shown).max(0.0);
         let st = cx.state::<PromptState>();
         st.scroll = st.scroll.clamp((caret + self.line_h - shown).max(0.0), caret.max(0.0)).min(most);
+        if std::mem::replace(&mut st.focus, self.focus) != self.focus && self.focus != 0 {
+            cx.request_focus();
+        }
         Size::new(width, shown + PAD.1 * 2.0)
     }
 

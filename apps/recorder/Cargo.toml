@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 neo.workspace = true
 neo-desktop.workspace = true
+neo-video.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 global-hotkey = "0.8"
 # Screenshots are put on the clipboard as pictures.

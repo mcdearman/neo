@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 use neo::prelude::*;
 use neo::{Image, Point, Proxy, Rect, Size};
+use neo_desktop::capture_keys;
 use neo_desktop::fs::human_bytes_binary;
 use neo_desktop::pointing::{self, Scrolling};
 use neo_desktop::tiling::{self, Layout, Mode, NewWindow, Windowing};
@@ -26,9 +27,12 @@ use neo_desktop::{Appearance, Desktop, SchemePref};
 mod bluetooth;
 mod color;
 mod network;
+#[cfg(windows)]
+mod radio;
 mod sound;
 mod startup;
 mod wallpaper;
+mod wifi;
 mod windowing;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,6 +150,14 @@ struct Settings {
     choosing: Option<(bool, Point)>,
     /// How this computer is connected, and Bluetooth, once each has been asked.
     network: Option<network::Network>,
+    /// What the system says of Wi-Fi, once asked.
+    wifi: Option<wifi::Wifi>,
+    /// The network whose password is being typed, and what has been.
+    joining: Option<(String, String)>,
+    /// The network being joined, while that is waited on.
+    busy: Option<String>,
+    /// When Wi-Fi was last turned on or off here.
+    wifi_changed: Option<std::time::Instant>,
     bluetooth: Option<bluetooth::Bluetooth>,
     /// Which of the background apps start at login, as last looked.
     starting: [bool; 4],
@@ -222,8 +234,21 @@ enum Msg {
     /// What the system says of the network, and of Bluetooth.
     Network(network::Network),
     Bluetooth(bluetooth::Bluetooth),
-    Wifi(bool),
     BluetoothPower(bool),
+    /// What the system says of Wi-Fi, and the time to ask again.
+    WifiFound(wifi::Wifi),
+    WifiTick,
+    WifiPower(bool),
+    /// Join this network: at once, or after its password is typed.
+    WifiPick(String),
+    WifiPassword(String),
+    WifiConnect,
+    WifiCancel,
+    WifiJoined(String, Result<(), String>),
+    WifiLeave,
+    WifiForget(String),
+    /// Open the system's setting that lets apps know where the computer is.
+    OpenLocation,
     /// Open System Monitor, where what is passing over the network is shown.
     OpenMonitor,
     /// Whether one of the background apps starts at login.
@@ -271,6 +296,8 @@ const TILE_GAP: f32 = 6.0;
 /// long after a change made here it leaves the system to catch up.
 const SOUND_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
 const SOUND_SETTLES: std::time::Duration = std::time::Duration::from_millis(900);
+/// How often the Network page looks for Wi-Fi networks again.
+const WIFI_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 /// How often the Windows page asks how the tiling is going.
 const WINDOWS_EVERY: std::time::Duration = std::time::Duration::from_millis(1000);
 
@@ -296,6 +323,10 @@ impl Settings {
             sound_changed: None,
             choosing: None,
             network: None,
+            wifi: None,
+            joining: None,
+            busy: None,
+            wifi_changed: None,
             bluetooth: None,
             starting: [false; 4],
             tried: None,
@@ -368,10 +399,31 @@ impl Settings {
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(wait));
             match page {
-                Page::Network => proxy.send(Msg::Network(network::read())),
+                // The connections first, which are the quicker to be told of.
+                Page::Network => proxy.send(Msg::Network(network::read())) && proxy.send(Msg::WifiFound(wifi::read())),
                 _ => proxy.send(Msg::Bluetooth(bluetooth::read())),
             };
         });
+    }
+
+    fn wifi_network(&self, name: &str) -> Option<wifi::Network> {
+        self.wifi.as_ref()?.networks.iter().find(|n| n.name == name).cloned()
+    }
+
+    /// Starts joining a network, off the main thread as it takes a while.
+    /// The password is not kept here once handed over.
+    fn join(&mut self, network: wifi::Network, password: String) {
+        (self.joining, self.error, self.busy) = (None, None, Some(network.name.clone()));
+        // Tests must not change what this computer is joined to.
+        if cfg!(test) {
+            return;
+        }
+        if let Some(proxy) = self.proxy.clone() {
+            std::thread::spawn(move || {
+                let done = wifi::join(&network, &password);
+                proxy.send(Msg::WifiJoined(network.name, done));
+            });
+        }
     }
 
     /// Has small copies made of these pictures, off the main thread, each
@@ -484,6 +536,10 @@ impl App for Settings {
         if self.page == Page::Sound {
             subs.push(Subscription::every(SOUND_EVERY, Msg::SoundTick));
         }
+        // The Network page, where there is Wi-Fi, the networks coming into range and going out of it.
+        if self.page == Page::Network && self.wifi.as_ref().is_some_and(|w| w.adapter) {
+            subs.push(Subscription::every(WIFI_EVERY, Msg::WifiTick));
+        }
         // And the Windows page what NeoShell is doing, and what the tiling's keys change.
         if matches!(self.page, Page::Trackpad | Page::Mouse) {
             subs.push(Subscription::every(WINDOWS_EVERY, Msg::ScrollTick));
@@ -500,7 +556,7 @@ impl App for Settings {
                 self.page = p;
                 self.error = None;
                 // A page is gone to as it is at first, with nothing open over it.
-                (self.picker, self.choosing) = (None, None);
+                (self.picker, self.choosing, self.joining) = (None, None, None);
                 self.arrive();
             }
             Msg::Wallpaper(path) => match self.set_wallpaper(&path) {
@@ -563,23 +619,14 @@ impl App for Settings {
                     self.error = Some("The system would not use that device.".into());
                 }
             }
-            Msg::Network(found) => self.network = Some(found),
-            Msg::Bluetooth(found) => self.bluetooth = Some(found),
-            Msg::Wifi(on) => {
-                let device = self.network.as_ref().and_then(|n| n.connections.iter().find(|c| c.wifi)).map(|c| c.device.clone());
-                match device.map(|d| if cfg!(test) { Ok(()) } else { network::set_wifi(&d, on) }) {
-                    Some(Ok(())) => {
-                        if let Some(n) = &mut self.network {
-                            n.wifi_on = Some(on);
-                        }
-                        self.error = None;
-                        // It takes a few seconds to join a network, or to leave one.
-                        self.ask(Page::Network, 4000);
-                    }
-                    Some(Err(e)) => self.error = Some(e),
-                    None => {}
+            Msg::Network(found) => {
+                // Not while a password is being typed: a card coming or going
+                // above the field would move it.
+                if self.joining.is_none() {
+                    self.network = Some(found);
                 }
             }
+            Msg::Bluetooth(found) => self.bluetooth = Some(found),
             Msg::BluetoothPower(on) => {
                 if cfg!(test) || bluetooth::set_power(on) {
                     if let Some(b) = &mut self.bluetooth {
@@ -588,6 +635,93 @@ impl App for Settings {
                     self.ask(Page::Bluetooth, 2500);
                 } else {
                     self.error = Some("Bluetooth could not be changed.".into());
+                }
+            }
+            Msg::WifiFound(found) => {
+                // Not over the list while a password is being typed, which
+                // could move the field; nor over a switch just made here.
+                if self.joining.is_none() && self.wifi_changed.is_none_or(|t| t.elapsed() >= SOUND_SETTLES) {
+                    self.wifi = Some(found);
+                }
+            }
+            Msg::WifiTick => {
+                if self.joining.is_none() {
+                    self.ask(Page::Network, 0);
+                }
+            }
+            Msg::WifiPower(on) => {
+                // Tests must not change this computer's Wi-Fi.
+                if cfg!(test) || wifi::set_power(on) {
+                    if let Some(w) = &mut self.wifi {
+                        w.on = Some(on);
+                    }
+                    (self.error, self.joining) = (None, None);
+                    self.wifi_changed = Some(std::time::Instant::now());
+                    self.ask(Page::Network, 2500);
+                } else {
+                    self.error = Some("The system would not change Wi-Fi. It may need an administrator.".into());
+                }
+            }
+            Msg::WifiPick(name) => {
+                let Some(network) = self.wifi_network(&name).filter(|_| self.busy.is_none()) else { return };
+                self.error = None;
+                if network.profile.is_none() && network.security.needs_password() {
+                    self.joining = Some((name, String::new()));
+                } else {
+                    self.join(network, String::new());
+                }
+            }
+            Msg::WifiPassword(typed) => {
+                if let Some((_, password)) = &mut self.joining {
+                    *password = typed;
+                }
+            }
+            Msg::WifiConnect => {
+                let Some((name, password)) = self.joining.clone() else { return };
+                let Some(network) = self.wifi_network(&name).filter(|n| wifi::long_enough(n.security, &password) && self.busy.is_none()) else { return };
+                self.join(network, password);
+            }
+            Msg::WifiCancel => self.joining = None,
+            Msg::WifiJoined(name, done) => {
+                self.busy = None;
+                match done {
+                    Ok(()) => {
+                        if let Some(w) = &mut self.wifi {
+                            for n in &mut w.networks {
+                                n.connected = n.name == name;
+                            }
+                        }
+                    }
+                    Err(e) => self.error = Some(e).filter(|_| self.page == Page::Network),
+                }
+                self.ask(Page::Network, 500);
+            }
+            Msg::WifiLeave => {
+                if cfg!(test) || wifi::leave() {
+                    for n in self.wifi.iter_mut().flat_map(|w| &mut w.networks) {
+                        n.connected = false;
+                    }
+                    self.error = None;
+                    self.ask(Page::Network, 1500);
+                } else {
+                    self.error = Some("The system would not leave that network.".into());
+                }
+            }
+            Msg::WifiForget(name) => {
+                let Some(profile) = self.wifi_network(&name).and_then(|n| n.profile) else { return };
+                if cfg!(test) || wifi::forget(&profile) {
+                    for n in self.wifi.iter_mut().flat_map(|w| &mut w.networks).filter(|n| n.name == name) {
+                        (n.profile, n.connected) = (None, false);
+                    }
+                    self.error = None;
+                    self.ask(Page::Network, 1500);
+                } else {
+                    self.error = Some(format!("The system would not forget {name}. It may need an administrator."));
+                }
+            }
+            Msg::OpenLocation => {
+                if cfg!(windows) && !cfg!(test) {
+                    let _ = neo_desktop::command("explorer").arg("ms-settings:privacy-location").spawn();
                 }
             }
             Msg::OpenMonitor => {
@@ -799,16 +933,14 @@ impl Settings {
         }
         let page = split(side, scrollable(container(main).padding([30.0, 26.0]).max_width(720.0)));
         // The list of sound devices hangs over everything, from the control that opened it.
-        match self.choosing {
-            Some((input, at)) => {
-                let mut items: Vec<MenuItem<Msg>> = self.devices.iter().filter(|d| if input { d.input } else { d.output }).map(|d| if (input && d.default_input) || (!input && d.default_output) { MenuItem::new(d.name.clone(), Msg::CloseChoice).icon(icons::CHECK) } else { MenuItem::new(d.name.clone(), Msg::PickDevice(d.id, input)) }).collect();
-                if items.is_empty() {
-                    items.push(MenuItem::disabled("None"));
-                }
-                stack().width(Length::Fill).height(Length::Fill).push(page).push(popup_menu(at, items, Msg::CloseChoice)).into()
+        let menu = self.choosing.map(|(input, at)| {
+            let mut items: Vec<MenuItem<Msg>> = self.devices.iter().filter(|d| if input { d.input } else { d.output }).map(|d| if (input && d.default_input) || (!input && d.default_output) { MenuItem::new(d.name.clone(), Msg::CloseChoice).icon(icons::CHECK) } else { MenuItem::new(d.name.clone(), Msg::PickDevice(d.id, input)) }).collect();
+            if items.is_empty() {
+                items.push(MenuItem::disabled("None"));
             }
-            None => page,
-        }
+            popup_menu(at, items, Msg::CloseChoice).into()
+        });
+        neo_desktop::ui::over(page, menu)
     }
 }
 
@@ -968,20 +1100,90 @@ impl Settings {
         page.push(text("These are the system's own: changing them here is the same as changing them in its sound settings or with the keyboard's volume keys.").role(TextRole::Caption).tone(Tone::Muted)).into()
     }
 
+    /// The Network page's part about Wi-Fi.
+    fn wifi_part(&self) -> Element<Msg> {
+        let Some(wifi) = &self.wifi else {
+            return text("Looking for Wi-Fi…").tone(Tone::Muted).into();
+        };
+        if !wifi.adapter {
+            let said = if cfg!(windows) { "Windows sees no Wi-Fi adapter. If this computer has Wi-Fi, look for it in Device Manager, and see that it is turned on in the firmware (BIOS) settings." } else { "No Wi-Fi adapter was found on this computer. One that is turned off in the system or in its firmware does not show here." };
+            return group(vec![text(said).tone(Tone::Muted).width(Length::Fill).into()]);
+        }
+        let mut page = column().spacing(18.0).width(Length::Fill);
+        if let Some(on) = wifi.on {
+            page = page.push(group(vec![setting("Wi-Fi", if on { "On." } else { "Off. Turning it on looks for networks again." }, toggle(on, Msg::WifiPower))]));
+        }
+        if wifi.on == Some(false) {
+            return page.into();
+        }
+        if wifi.listing == wifi::Listing::NeedsLocation {
+            return page
+                .push(notice(Tone::Warn, "Windows tells apps which networks are around only while location access is on, with desktop apps allowed it."))
+                .push(button("Open Location Settings").on_press(Msg::OpenLocation))
+                .into();
+        }
+        let rows: Vec<Element<Msg>> = wifi.networks.iter().map(|n| self.wifi_row(n)).collect();
+        let remembered = wifi.listing == wifi::Listing::Remembered;
+        page = page.push(section(if remembered { "Remembered networks" } else { "Networks" }));
+        if rows.is_empty() {
+            page = page.push(group(vec![text(if remembered { "No networks are remembered." } else { "No networks in range yet." }).tone(Tone::Muted).into()]));
+        } else {
+            page = page.push(group(rows));
+        }
+        if remembered {
+            page = page.push(text("macOS lists for apps only the networks it remembers. Join a new one from the Wi-Fi menu in the menu bar.").role(TextRole::Caption).tone(Tone::Muted).width(Length::Fill));
+        }
+        page.into()
+    }
+
+    /// One network: what it is, what can be done with it, and the field
+    /// for its password while that is asked for.
+    fn wifi_row(&self, n: &wifi::Network) -> Element<Msg> {
+        let about = [Some(n.security.words()), n.profile.as_ref().map(|_| "Remembered"), n.signal.map(wifi::strength)].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
+        let words = column().spacing(1.0).width(Length::Fill).push(text(n.name.clone()).role(TextRole::Strong).no_wrap()).push(text(about).role(TextRole::Caption).tone(Tone::Muted));
+        let mut line = row().spacing(10.0).align(Align::Center).width(Length::Fill).push(icon(icons::WIFI).size(16.0).tone(if n.connected { Tone::Accent } else { Tone::Faint })).push(words);
+        let asking = self.joining.as_ref().filter(|(name, _)| *name == n.name);
+        if self.busy.as_ref() == Some(&n.name) {
+            line = line.push(text("Joining…").role(TextRole::Caption).tone(Tone::Muted));
+        } else {
+            if n.connected {
+                line = line.push(text("Connected").role(TextRole::Caption).tone(Tone::Good));
+                if wifi::CAN_LEAVE {
+                    line = line.push(button("Disconnect").on_press(Msg::WifiLeave));
+                }
+            }
+            if n.profile.is_some() {
+                line = line.push(button("Forget").on_press(Msg::WifiForget(n.name.clone())));
+            }
+            if !n.connected && asking.is_none() {
+                if n.profile.is_some() || n.security.joinable() {
+                    line = line.push(button("Join").on_press_maybe(self.busy.is_none().then(|| Msg::WifiPick(n.name.clone()))));
+                } else {
+                    line = line.push(text("Join from the system's settings").role(TextRole::Caption).tone(Tone::Muted));
+                }
+            }
+        }
+        let Some((_, password)) = asking else { return line.into() };
+        let ready = wifi::long_enough(n.security, password);
+        let entry = row()
+            .spacing(10.0)
+            .align(Align::Center)
+            .width(Length::Fill)
+            .push(text_input("Password", password.clone()).secure(true).autofocus(true).on_input(Msg::WifiPassword).on_submit(Msg::WifiConnect).on_cancel(Msg::WifiCancel))
+            .push(button("Cancel").on_press(Msg::WifiCancel))
+            .push(button("Join").kind(ButtonKind::Accent).on_press_maybe(ready.then_some(Msg::WifiConnect)));
+        column().spacing(12.0).width(Length::Fill).push(line).push(entry).into()
+    }
+
     fn network_page(&self) -> Element<Msg> {
         let Some(net) = &self.network else {
             return text("Asking how this computer is connected…").tone(Tone::Muted).into();
         };
         let mut page = column().spacing(18.0).width(Length::Fill);
-        if let Some(on) = net.wifi_on {
-            page = page.push(group(vec![setting("Wi-Fi", if on { "On. Turning it off leaves every Wi-Fi network." } else { "Off." }, toggle(on, Msg::Wifi))]));
-        }
         let fact = |k: &str, v: String| -> Element<Msg> { row().spacing(16.0).width(Length::Fill).push(text(k).tone(Tone::Muted).width(140.0)).push(text(v).mono().role(TextRole::Caption).width(Length::Fill)).into() };
         for c in &net.connections {
             let state = if c.connected() {
                 ("Connected", Tone::Good)
-            } else if c.wifi && net.wifi_on == Some(false) {
-                ("Off", Tone::Muted)
             } else {
                 ("Not connected", Tone::Muted)
             };
@@ -1003,6 +1205,8 @@ impl Settings {
         if net.connections.is_empty() {
             page = page.push(group(vec![text("This computer is not connected to a network.").tone(Tone::Muted).into()]));
         }
+        // After the connections, which are few: the networks in range can be many.
+        page = page.push(section("Wi-Fi")).push(self.wifi_part());
         page.push(row().spacing(12.0).align(Align::Center).width(Length::Fill).push(text("What is passing over the network, and which programs are using it, is in System Monitor.").role(TextRole::Caption).tone(Tone::Muted).width(Length::Fill)).push(button("Open System Monitor").on_press(Msg::OpenMonitor))).into()
     }
 
@@ -1033,11 +1237,18 @@ impl Settings {
     fn windows_page(&self) -> Element<Msg> {
         let w = &self.windowing;
         let tiling = w.mode == Mode::Tiling;
+        // The scratchpad is Neo's own compositor's, which is for Linux.
+        let modes: &'static [Mode] = if cfg!(all(unix, not(target_os = "macos"))) { &Mode::ALL } else { &[Mode::Floating, Mode::Tiling] };
         let wide = |control: Slider<Msg>| container(control).width(220.0);
         let mut page = column().spacing(18.0).width(Length::Fill).push(group(vec![setting(
             "Windows are",
-            if tiling { "Tiled: laid out to share the screen, and laid out again as they open and close." } else { "Floating: each stays where you put it. Coming back from tiling, they return to where they were." },
-            segmented(["Floating", "Tiling"], Some(usize::from(tiling)), |i| Msg::WindowMode(if i == 1 { Mode::Tiling } else { Mode::Floating })),
+            match w.mode {
+                Mode::Tiling => "Tiled: laid out to share the screen, and laid out again as they open and close.",
+                Mode::Floating => "Floating: each stays where you put it. Coming back from tiling, they return to where they were.",
+                Mode::Scratchpad if !modes.contains(&Mode::Scratchpad) => "On a scratchpad, which this system cannot do: here they float.",
+                Mode::Scratchpad => "On a scratchpad: they lie about, and one moved to the side grows smaller. This needs Neo's own desktop.",
+            },
+            segmented(modes.iter().map(|m| m.name()), modes.iter().position(|m| *m == w.mode), |i| Msg::WindowMode(modes[i])),
         )]));
         if !tiling {
             return page.push(text("Tiling arranges the windows of every app so that none covers another, the way a tiling window manager does. Turn it on to choose a layout.").role(TextRole::Caption).tone(Tone::Muted).width(Length::Fill)).into();
@@ -1169,15 +1380,19 @@ impl Settings {
     fn shortcuts(&self) -> Element<Msg> {
         let mac = cfg!(target_os = "macos");
         let key = |mac_keys: &str, other: &str| if mac { mac_keys.to_owned() } else { other.to_owned() };
+        // NeoCap's can be changed, in NeoCap: what they now are is read from its settings.
+        // (Tests show the usual ones, whatever this computer's have been made.)
+        let caps = if cfg!(test) { capture_keys::Action::ALL.map(|a| Some(a.default_keys())) } else { capture_keys::load() };
+        let cap = |action: capture_keys::Action| caps[action.index()].as_ref().map_or_else(|| "Off".to_owned(), |keys| keys.shown());
         let line = |keys: String, what: &str| -> Element<Msg> { row().spacing(16.0).align(Align::Center).width(Length::Fill).push(text(what).width(Length::Fill)).push(container(text(keys).mono().role(TextRole::Strong)).surface(Surface::Pressed).radius(6.0).padding([10.0, 4.0])).into() };
         column()
             .spacing(18.0)
             .width(Length::Fill)
             .push(section("From anywhere"))
-            .push(group(vec![line(key("⌘ '", "Ctrl + '"), "Search for an app and open it"), line(key("⌘ ⇧ A", "Ctrl + Shift + A"), "Ask Apollo"), line(key("⌘ ⇧ S", "Ctrl + Shift + S"), "Take a screenshot"), line(key("⌘ ⇧ R", "Ctrl + Shift + R"), "Record the screen, or stop recording")]))
+            .push(group(vec![line(key("⌘ '", "Ctrl + '"), "Search for an app and open it"), line(key("⌘ ⇧ A", "Ctrl + Shift + A"), "Ask Apollo"), line(cap(capture_keys::Action::Screenshot), "Take a screenshot"), line(cap(capture_keys::Action::Open), "Open NeoCap, or stop recording"), line(cap(capture_keys::Action::SaveReplay), "Save the last few minutes, with background recording on")]))
             .push(section("In every Neo app"))
             .push(group(vec![line(key("⌘ ,", "Ctrl + ,"), "This window's settings"), line(key("⌘ Q", "Ctrl + Q"), "Quit the app"), line(key("⌘ W", "Ctrl + W"), "Close the window")]))
-            .push(text(if mac { "The first four work while the Launcher and NeoCap are running, which is what Startup is for. They cannot be changed here yet." } else { "On Linux the desktop's own settings bind keys: bind them to neo-launcher, neo-launcher --ask and neo-recorder. They cannot be changed here yet." }).role(TextRole::Caption).tone(Tone::Muted).width(Length::Fill))
+            .push(text(if mac { "These work while the Launcher and NeoCap are running, which is what Startup is for. NeoCap's are changed in its own settings, the gear in its pane; the others cannot be changed yet." } else { "These work while the Launcher and NeoCap are running. NeoCap's are changed in its own settings, the gear in its pane; the Launcher's cannot be changed yet, and on Linux are bound in the desktop's own settings to neo-launcher and neo-launcher --ask." }).role(TextRole::Caption).tone(Tone::Muted).width(Length::Fill))
             .into()
     }
 
@@ -1236,7 +1451,7 @@ fn snapshots(dir: std::path::PathBuf) {
         app.arrive();
         // With no thread to ask on here, what takes a moment is asked in place.
         match page {
-            Page::Network => app.network = Some(network::read()),
+            Page::Network => (app.network, app.wifi) = (Some(network::read()), Some(wifi::read())),
             Page::Bluetooth => app.bluetooth = Some(bluetooth::read()),
             // As it is with tiling on, whatever is set on this computer. (Shown, not saved.)
             Page::Windows => (app.windowing, app.tiler) = (Windowing { mode: Mode::Tiling, floating: vec!["System Settings".into()], ..Windowing::default() }, Some((true, Some(tiling::Status { allowed: true, windows: 3, possible: true })))),
@@ -1474,9 +1689,47 @@ mod tests {
         settings.update(Msg::Page(Page::Network));
         assert_eq!(settings.network, None, "asked for, and not there yet");
         let wifi = network::Connection { name: "Wi-Fi".into(), device: "en0".into(), mac: "7a:41".into(), address: Some("192.168.1.20".into()), router: Some("192.168.1.1".into()), automatic: true, dns: vec![], wifi: true };
-        settings.update(Msg::Network(network::Network { connections: vec![wifi], wifi_on: Some(true) }));
-        settings.update(Msg::Wifi(false));
-        assert_eq!(settings.network.as_ref().and_then(|n| n.wifi_on), Some(false));
+        settings.update(Msg::Network(network::Network { connections: vec![wifi] }));
+
+        // Wi-Fi: a new network asks for its password first, a remembered one does not.
+        settings.update(Msg::WifiFound(wifi::Wifi::default()));
+        assert_eq!(settings.subscriptions().len(), 1, "with no adapter there is nothing to look again for");
+        let net = |name: &str, security, profile: Option<&str>| wifi::Network { name: name.into(), signal: Some(70), security, connected: false, profile: profile.map(str::to_owned) };
+        let found = wifi::Wifi { adapter: true, on: Some(true), listing: wifi::Listing::InRange, networks: vec![net("Home", wifi::Security::Wpa2, Some("Home")), net("Cafe", wifi::Security::Wpa2, None)] };
+        settings.update(Msg::WifiFound(found.clone()));
+        assert_eq!(settings.subscriptions().len(), 2, "the page looks again and again while it shows");
+        settings.update(Msg::WifiPick("Cafe".into()));
+        settings.update(Msg::WifiPassword("short".into()));
+        settings.update(Msg::WifiConnect);
+        assert_eq!((settings.joining.clone(), settings.busy.clone()), (Some(("Cafe".into(), "short".into())), None), "too short to be its password");
+        // A look that comes back meanwhile does not move the field being typed in.
+        settings.update(Msg::WifiFound(wifi::Wifi::default()));
+        settings.update(Msg::Network(network::Network::default()));
+        assert_eq!((settings.wifi.as_ref(), settings.network.as_ref().map(|n| n.connections.len())), (Some(&found), Some(1)));
+        // Its row, with the field, draws.
+        let mut h = Harness::new(settings, Size::new(920.0, 640.0)).unwrap();
+        h.render(1.0);
+        let mut settings = std::mem::replace(h.app_mut(), Settings::new());
+        settings.update(Msg::WifiPassword("long enough".into()));
+        settings.update(Msg::WifiConnect);
+        assert_eq!((settings.joining.clone(), settings.busy.as_deref()), (None, Some("Cafe")), "the password is not kept once handed over");
+        settings.update(Msg::WifiPick("Home".into()));
+        assert_eq!(settings.busy.as_deref(), Some("Cafe"), "one at a time");
+        settings.update(Msg::WifiJoined("Cafe".into(), Err("Could not join Cafe. Check the password.".into())));
+        assert!(settings.busy.is_none() && settings.error.as_deref().is_some_and(|e| e.contains("Cafe")));
+        settings.update(Msg::WifiPick("Home".into()));
+        assert_eq!((settings.joining.clone(), settings.busy.as_deref(), settings.error.clone()), (None, Some("Home"), None));
+        settings.update(Msg::WifiJoined("Home".into(), Ok(())));
+        assert!(settings.wifi.as_ref().unwrap().networks[0].connected);
+        settings.update(Msg::WifiLeave);
+        assert!(!settings.wifi.as_ref().unwrap().networks[0].connected);
+        settings.update(Msg::WifiForget("Home".into()));
+        assert_eq!(settings.wifi.as_ref().unwrap().networks[0].profile, None);
+        settings.update(Msg::WifiPower(false));
+        assert_eq!(settings.wifi.as_ref().and_then(|w| w.on), Some(false));
+        settings.update(Msg::WifiFound(found));
+        assert_eq!(settings.wifi.as_ref().and_then(|w| w.on), Some(false), "a stale answer just after the switch");
+        settings.update(Msg::OpenLocation);
         settings.update(Msg::Page(Page::Bluetooth));
         settings.update(Msg::Bluetooth(bluetooth::Bluetooth { on: Some(true), devices: vec![bluetooth::Device { name: "Magic Keyboard".into(), kind: "Keyboard".into(), connected: true, battery: Some("80%".into()) }] }));
         settings.update(Msg::BluetoothPower(false));

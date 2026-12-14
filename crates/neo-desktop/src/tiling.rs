@@ -12,13 +12,42 @@ use neo::Rect;
 
 use crate::config::{self, File};
 
-/// Whether windows are tiled.
+/// How windows are kept: where they are put, tiled, or on a scratchpad.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     /// Windows stay where they are put, as on any desktop.
     Floating,
     /// Windows are laid out to share the screen.
     Tiling,
+    /// Windows lie about, and one moved to the side grows smaller. Only
+    /// Neo's own compositor can do it; elsewhere windows are left to float.
+    Scratchpad,
+}
+
+impl Mode {
+    pub const ALL: [Mode; 3] = [Mode::Floating, Mode::Tiling, Mode::Scratchpad];
+
+    /// What it is called in `neo.toml`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Mode::Floating => "floating",
+            Mode::Tiling => "tiling",
+            Mode::Scratchpad => "scratchpad",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Floating => "Floating",
+            Mode::Tiling => "Tiling",
+            Mode::Scratchpad => "Scratchpad",
+        }
+    }
+
+    /// The mode with this name in `neo.toml`, if there is one.
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.id() == id)
+    }
 }
 
 /// How tiled windows share a screen.
@@ -150,7 +179,7 @@ impl Windowing {
     pub fn read(file: &File) -> Self {
         let mut w = Self::default();
         let num = |key: &str, lo: f32, hi: f32, or: f32| file.number(&["windows", key]).map_or(or, |n| (n as f32).clamp(lo, hi));
-        w.mode = if file.text(&["windows", "mode"]) == Some("tiling") { Mode::Tiling } else { Mode::Floating };
+        w.mode = file.text(&["windows", "mode"]).and_then(Mode::from_id).unwrap_or(w.mode);
         w.layout = file.text(&["windows", "layout"]).and_then(|v| Layout::ALL.into_iter().find(|l| l.id() == v)).unwrap_or(w.layout);
         w.ratio = num("main-share", RATIOS.0, RATIOS.1, w.ratio);
         w.masters = num("main-windows", 1.0, MOST_MASTERS as f32, w.masters as f32).round() as u32;
@@ -167,7 +196,7 @@ impl Windowing {
 
     /// Puts the settings into a file, leaving whatever else is in it.
     pub fn write(&self, file: &mut File) {
-        file.set(&["windows", "mode"], if self.mode == Mode::Tiling { "tiling" } else { "floating" });
+        file.set(&["windows", "mode"], self.mode.id());
         file.set(&["windows", "layout"], self.layout.id());
         file.set_number(&["windows", "main-share"], self.ratio);
         file.set(&["windows", "main-windows"], i64::from(self.masters));
@@ -367,6 +396,19 @@ mod tests {
                 check(&rects, &w);
             }
         }
+    }
+
+    #[test]
+    fn every_mode_is_kept_as_it_was_chosen() {
+        for mode in Mode::ALL {
+            let w = Windowing { mode, ..Windowing::default() };
+            assert_eq!(Windowing::parse(&w.encode()).mode, mode);
+        }
+        // Read, changed in something else and written, the mode stays.
+        let mut file = File::parse("[windows]\nmode = \"scratchpad\" # mine\ngap = 4\n");
+        Windowing { gap: 8.0, ..Windowing::read(&file) }.write(&mut file);
+        assert!(file.encode().contains("mode = \"scratchpad\" # mine"), "{}", file.encode());
+        assert_eq!(Windowing::parse("[windows]\nmode = \"sideways\"").mode, Mode::Floating, "what makes no sense keeps the default");
     }
 
     #[test]
