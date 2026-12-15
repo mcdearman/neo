@@ -7,8 +7,8 @@
 //! desktop no one else is there to.
 //!
 //! What is understood: the summary and body (its markup taken out), a
-//! picture from `image-data`, `image-path` or a file named as the app's
-//! icon, actions (the default one by clicking the card, two others as
+//! picture from `image-data`, `image-path`, or the app's icon (a file, or
+//! a name in the icon theme), actions (the default one by clicking the card, two others as
 //! buttons), how long to stay (`expire_timeout`, and `urgency` 2 to stay
 //! until put away), replacing one shown before, and closing one. Back go
 //! `NotificationClosed` and `ActionInvoked`.
@@ -208,6 +208,15 @@ mod bus {
         pixels(int(0)?, int(1)?, int(2)?, alpha, int(4)?, int(5)?, &data)
     }
 
+    /// An icon named from the icon theme, as it is drawn on a card.
+    fn themed(name: &str) -> Option<Pixels> {
+        use neo_desktop::icons::theme::{Themes, pixels};
+        const SIDE: u32 = 104;
+        static THEMES: std::sync::OnceLock<Themes> = std::sync::OnceLock::new();
+        let found = THEMES.get_or_init(Themes::current).find(name, SIDE)?;
+        pixels(&found, SIDE).map(|rgba| (SIDE, SIDE, rgba))
+    }
+
     fn hinted_text(hints: &HashMap<String, OwnedValue>, keys: &[&str]) -> Option<String> {
         keys.iter().find_map(|k| match hints.get(*k).map(|v| &**v) {
             Some(Value::Str(s)) => Some(s.to_string()),
@@ -227,9 +236,13 @@ mod bus {
                 *next
             };
             let critical = matches!(hints.get("urgency").map(|v| &**v), Some(Value::U8(2)));
-            let picture = hinted_text(&hints, &["image-path", "image_path"]).or_else(|| Some(app_icon).filter(|i| !i.is_empty())).and_then(|named| file(&named));
-            // Its pixels come with it, or are read from the file it names.
-            let pixels = hinted_pixels(&hints).map(crate::shrunk).or_else(|| picture.as_deref().and_then(crate::thumbnail));
+            let named = hinted_text(&hints, &["image-path", "image_path"]).or_else(|| Some(app_icon).filter(|i| !i.is_empty()));
+            // Its pixels come with it, or are read from the file it names, or are its icon in the theme.
+            let pixels = hinted_pixels(&hints).map(crate::shrunk).or_else(|| match named.as_deref().map(|n| (n, file(n))) {
+                Some((_, Some(path))) => crate::thumbnail(&path),
+                Some((name, None)) => themed(name),
+                None => None,
+            });
             let (actions, default_action) = super::actions(&actions);
             // With no summary, the app's name says who it is from.
             let title = if summary.trim().is_empty() { app_name } else { summary };

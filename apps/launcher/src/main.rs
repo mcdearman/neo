@@ -438,7 +438,7 @@ mod tests {
     use super::*;
 
     fn app(name: &str) -> AppEntry {
-        AppEntry { name: name.into(), path: PathBuf::from(format!("/Applications/{name}.app")), place: "Applications".into(), exec: None }
+        AppEntry { name: name.into(), path: PathBuf::from(format!("/Applications/{name}.app")), place: "Applications".into(), exec: None, icon: None }
     }
 
     fn launcher() -> Launcher {

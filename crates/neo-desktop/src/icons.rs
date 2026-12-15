@@ -1,5 +1,6 @@
 //! The icon the system shows for a file: an app's own, a shortcut's being
-//! that of what it opens.
+//! that of what it opens. On Linux, the icons apps name in their desktop
+//! entries and notifications, from the icon theme: see [`theme`].
 
 use std::path::Path;
 
@@ -18,6 +19,9 @@ pub fn of_file(path: &Path, side: usize) -> Option<Image> {
         None
     }
 }
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub mod theme;
 
 /// Reads the icon Windows shows for a file, as the shell gives it.
 #[cfg(windows)]
