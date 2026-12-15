@@ -292,6 +292,63 @@ impl Windowing {
     }
 }
 
+/// How the scratchpad makes windows smaller towards the sides of the
+/// screen, kept under `[scratchpad]` in `neo.toml`. Neo's compositor reads
+/// these, with the same bounds and defaults.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scratchpad {
+    /// The size of a window right at the edge, as a share of its own.
+    pub smallest: f32,
+    /// How far in from each side windows shrink, as a share of the screen's width.
+    pub reach: f32,
+}
+
+/// The least and most [`Scratchpad::smallest`] can be.
+pub const SMALLEST: (f32, f32) = (0.1, 0.8);
+/// The least and most [`Scratchpad::reach`] can be.
+pub const REACH: (f32, f32) = (0.05, 0.45);
+
+impl Default for Scratchpad {
+    fn default() -> Self {
+        Self { smallest: 0.22, reach: 0.2 }
+    }
+}
+
+impl Scratchpad {
+    pub fn load() -> Self {
+        Self::read(&File::desktop())
+    }
+
+    pub fn read(file: &File) -> Self {
+        let d = Self::default();
+        let num = |key: &str, (lo, hi): (f32, f32), or: f32| file.number(&["scratchpad", key]).map_or(or, |n| (n as f32).clamp(lo, hi));
+        Self { smallest: num("smallest", SMALLEST, d.smallest), reach: num("reach", REACH, d.reach) }
+    }
+
+    pub fn write(&self, file: &mut File) {
+        file.set_number(&["scratchpad", "smallest"], self.smallest);
+        file.set_number(&["scratchpad", "reach"], self.reach);
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let mut file = File::desktop();
+        if let Some(problem) = file.problem() {
+            return Err(std::io::Error::other(problem));
+        }
+        self.write(&mut file);
+        file.save()
+    }
+
+    /// How big a window is with its middle `from_side` of the screen's
+    /// width in from the nearer side, as the compositor works it out.
+    pub fn scale_at(&self, from_side: f32) -> f32 {
+        // The outermost part is all the smallest size.
+        let start = self.reach * 0.2;
+        let t = ((from_side - start) / (self.reach - start)).clamp(0.0, 1.0);
+        self.smallest + (1.0 - self.smallest) * t * t * (3.0 - 2.0 * t)
+    }
+}
+
 /// The keys that work the tiling while it is on, each held with Control
 /// and Option (Alt): the key, and what it does. NeoShell binds them and
 /// Settings lists them.
@@ -356,7 +413,19 @@ mod tests {
         }
     }
 
-    #[test]
+#[test]
+    fn the_scratchpad_is_kept_beside_the_windows_and_within_bounds() {
+        let mut file = File::parse("[windows]\nmode = \"scratchpad\"\n[scratchpad]\nsmallest = 0.01\n");
+        assert_eq!(Scratchpad::read(&file), Scratchpad { smallest: 0.1, reach: 0.2 }, "too small is the least, and what is missing its default");
+        Scratchpad { smallest: 0.5, reach: 0.3 }.write(&mut file);
+        assert_eq!(Scratchpad::read(&file), Scratchpad { smallest: 0.5, reach: 0.3 });
+        assert_eq!(Windowing::read(&file).mode, Mode::Scratchpad, "the windows' own are left as they were");
+        let s = Scratchpad::default();
+        assert_eq!((s.scale_at(0.0), s.scale_at(0.02), s.scale_at(0.5)), (0.22, 0.22, 1.0));
+        assert!(s.scale_at(0.1) > 0.22 && s.scale_at(0.1) < 1.0);
+    }
+
+        #[test]
     fn a_main_window_and_a_stack() {
         let w = plain();
         assert_eq!(w.arrange(0, SCREEN), vec![]);

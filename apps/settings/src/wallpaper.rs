@@ -4,8 +4,9 @@
 //! On macOS the system is asked directly. On Linux each desktop keeps
 //! its picture its own way; GNOME's and its relations' is set through
 //! `gsettings`, and others by `swww` or `feh` where those are there.
-//! What was chosen is also noted in Neo's settings, for Neo's own shell
-//! to draw when it has a desktop of its own.
+//! What was chosen is also kept as `[desktop] picture` in `neo.toml`,
+//! which Neo's own compositor draws. On Neo's desktop that is all there is
+//! to do; with none chosen, it draws a backdrop of its own.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -17,14 +18,33 @@ const MOST: usize = 80;
 /// The longest side of the small pictures shown to choose from.
 pub const THUMB_SIDE: u32 = 360;
 
-/// Where the picture last chosen in Settings is noted.
-pub fn noted_file() -> PathBuf {
+/// Where the picture last chosen in Settings was noted, before `neo.toml`.
+fn old_note() -> PathBuf {
     neo_desktop::config_dir().join("wallpaper")
 }
 
 /// The picture last chosen in Settings, if one was.
 pub fn noted() -> Option<PathBuf> {
-    std::fs::read_to_string(noted_file()).ok().map(|s| PathBuf::from(s.trim())).filter(|p| p.is_file())
+    let file = neo_desktop::config::File::desktop();
+    let kept = file.text(&["desktop", "picture"]).map(PathBuf::from);
+    let old = || std::fs::read_to_string(old_note()).ok().map(|s| PathBuf::from(s.trim()));
+    kept.or_else(old).filter(|p| p.is_file())
+}
+
+/// Keeps the picture for Neo's desktop, or that there is none.
+fn note(picture: Option<&Path>) -> Result<(), String> {
+    let mut file = neo_desktop::config::File::desktop();
+    if let Some(problem) = file.problem() {
+        return Err(problem);
+    }
+    match picture {
+        Some(path) => file.set(&["desktop", "picture"], path.to_string_lossy().into_owned()),
+        None => file.remove(&["desktop", "picture"]),
+    }
+    file.save().map_err(|e| e.to_string())?;
+    // What was noted before goes, so that it is not taken for what is set.
+    let _ = std::fs::remove_file(old_note());
+    Ok(())
 }
 
 /// The folders pictures come with the system in, and the user's own.
@@ -123,23 +143,31 @@ pub fn parse_uri(text: &str) -> Option<PathBuf> {
     String::from_utf8(out).ok().filter(|p| !p.is_empty()).map(PathBuf::from)
 }
 
-/// The picture on the desktop now, where the system says.
+/// The picture on the desktop now: on Neo's desktop the one it draws,
+/// elsewhere where the system says.
 pub fn current() -> Option<PathBuf> {
-    imp::current().or_else(noted)
+    if neo_desktop::autostart::neo_session() { noted() } else { imp::current().or_else(noted) }
 }
 
-/// Puts a picture on the desktop, and notes it. An error says why it
-/// could not be done.
+/// Puts a picture on the desktop, and keeps it for Neo's. An error says
+/// why it could not be done.
 pub fn set(path: &Path) -> Result<(), String> {
     if !path.is_file() {
         return Err(format!("{} is not there any more.", path.display()));
     }
-    imp::set(path)?;
-    let noted = noted_file();
-    if let Some(dir) = noted.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    let kept = note(Some(path)).map_err(|e| format!("The picture could not be kept in neo.toml: {e}"));
+    // On Neo's desktop, keeping it is setting it: the compositor draws it.
+    if neo_desktop::autostart::neo_session() {
+        return kept;
     }
-    std::fs::write(noted, path.to_string_lossy().as_bytes()).map_err(|e| format!("The picture was set, but could not be noted: {e}"))
+    imp::set(path)?;
+    kept
+}
+
+/// Takes the picture off Neo's desktop, which then draws its own backdrop:
+/// the background colour, with the accent glowing up from below.
+pub fn clear() -> Result<(), String> {
+    note(None).map_err(|e| format!("The picture could not be taken out of neo.toml: {e}"))
 }
 
 #[cfg(target_os = "macos")]
