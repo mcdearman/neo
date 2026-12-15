@@ -13,10 +13,18 @@
 mod expr;
 
 use neo::prelude::*;
-use neo::{Key, KeyEvent, Size};
+use neo::{Key, KeyEvent, Size, WindowGeometry};
 use neo_desktop::Desktop;
 
 const HISTORY_LIMIT: usize = 50;
+/// The window's size before it has said what it is.
+const START: Size = Size::new(760.0, 560.0);
+/// Narrower than this, the history is left out: in a small tile, say.
+const HISTORY_BELOW: f32 = 600.0;
+/// Below this, in width or height, the keys are closer together.
+const SMALL: Size = Size::new(440.0, 460.0);
+/// Shorter than this, Basic and Scientific are not offered: there is room only for the keys.
+const MODES_BELOW: f32 = 380.0;
 
 struct Calculator {
     desktop: Desktop,
@@ -25,6 +33,8 @@ struct Calculator {
     history: Vec<(String, f64)>,
     scientific: bool,
     error: Option<String>,
+    /// How big the window is: a small tile shows less.
+    size: Size,
 }
 
 #[derive(Clone, Debug)]
@@ -40,11 +50,13 @@ enum Msg {
     Poll,
     /// The Settings entry and panel every Neo app has.
     Desktop(neo_desktop::DesktopMsg),
+    /// The window has been moved or made another size.
+    Geometry(WindowGeometry),
 }
 
 impl Calculator {
     fn new() -> Self {
-        Self { desktop: Desktop::load(), input: String::new(), ans: 0.0, history: vec![], scientific: false, error: None }
+        Self { desktop: Desktop::load(), input: String::new(), ans: 0.0, history: vec![], scientific: false, error: None, size: START }
     }
 
     fn preview(&self) -> Option<Result<f64, String>> {
@@ -77,7 +89,7 @@ impl App for Calculator {
     }
 
     fn window(&self) -> WindowSettings {
-        WindowSettings { size: Size::new(760.0, 560.0), min_size: Some(Size::new(380.0, 480.0)), app_id: Some("org.neo.Calculator".into()), ..Default::default() }
+        WindowSettings { size: START, min_size: Some(Size::new(220.0, 280.0)), app_id: Some("org.neo.Calculator".into()), ..Default::default() }
     }
 
     fn app_menu(&self) -> Vec<MenuEntry<Msg>> {
@@ -90,6 +102,10 @@ impl App for Calculator {
 
     fn subscriptions(&self) -> Vec<Subscription<Msg>> {
         vec![Desktop::subscription(Msg::Poll)]
+    }
+
+    fn on_window_geometry(&self, geometry: WindowGeometry) -> Option<Msg> {
+        Some(Msg::Geometry(geometry))
     }
 
     fn on_key(&self, k: &KeyEvent) -> Option<Msg> {
@@ -139,6 +155,7 @@ impl App for Calculator {
             Msg::Poll => {
                 self.desktop.poll();
             }
+            Msg::Geometry(g) => self.size = g.frame.size(),
         }
     }
 
@@ -150,7 +167,15 @@ impl App for Calculator {
 impl Calculator {
     /// The window's content, which the settings panel goes over.
     fn content(&self) -> Element<Msg> {
-        row().spacing(12.0).width(Length::Fill).height(Length::Fill).padding([0.0, 12.0, 12.0, 12.0]).push(self.main()).push(self.history_panel()).into()
+        let small = self.small();
+        let edge = if small { 8.0 } else { 12.0 };
+        let r = row().spacing(12.0).width(Length::Fill).height(Length::Fill).padding([0.0, edge, edge, edge]).push(self.main());
+        if self.size.w >= HISTORY_BELOW { r.push(self.history_panel()).into() } else { r.into() }
+    }
+
+    /// Whether the window is small, as in a tile beside others.
+    fn small(&self) -> bool {
+        self.size.w < SMALL.w || self.size.h < SMALL.h
     }
 }
 
@@ -170,7 +195,7 @@ impl Calculator {
                 .push(text(result).mono().role(TextRole::Heading).tone(tone).align(Align::End).width(Length::Fill).no_wrap()),
         )
         .surface(Surface::Well)
-        .padding(14.0)
+        .padding(if self.small() { 10.0 } else { 14.0 })
         .width(Length::Fill);
 
         let basic: [[&'static str; 4]; 5] = [["C", "( )", "%", "÷"], ["7", "8", "9", "×"], ["4", "5", "6", "−"], ["1", "2", "3", "+"], ["0", ".", "⌫", "="]];
@@ -196,22 +221,27 @@ impl Calculator {
             }
             b.into()
         };
-        let mut pad = row().spacing(10.0).width(Length::Fill).height(Length::Fill);
+        let small = self.small();
+        let gap = if small { 6.0 } else { 10.0 };
+        let mut pad = row().spacing(gap).width(Length::Fill).height(Length::Fill);
         if self.scientific {
-            let mut col = column().spacing(10.0).width(Length::Portion(3)).height(Length::Fill);
+            let mut col = column().spacing(gap).width(Length::Portion(3)).height(Length::Fill);
             for r in sci {
-                col = col.push(r.iter().fold(row().spacing(10.0).width(Length::Fill).height(Length::Fill), |line, k| line.push(key(k))));
+                col = col.push(r.iter().fold(row().spacing(gap).width(Length::Fill).height(Length::Fill), |line, k| line.push(key(k))));
             }
             pad = pad.push(col);
         }
-        let mut col = column().spacing(10.0).width(Length::Portion(4)).height(Length::Fill);
+        let mut col = column().spacing(gap).width(Length::Portion(4)).height(Length::Fill);
         for r in basic {
-            col = col.push(r.iter().fold(row().spacing(10.0).width(Length::Fill).height(Length::Fill), |line, k| line.push(key(k))));
+            col = col.push(r.iter().fold(row().spacing(gap).width(Length::Fill).height(Length::Fill), |line, k| line.push(key(k))));
         }
         pad = pad.push(col);
 
-        let mode = row().width(Length::Fill).align(Align::Center).push(segmented(["Basic", "Scientific"], Some(self.scientific as usize), |i| Msg::Scientific(i == 1))).push(Space::fill_x());
-        container(column().spacing(14.0).width(Length::Fill).height(Length::Fill).push(mode).push(display).push(pad)).surface(Surface::Card).padding(16.0).width(Length::Fill).height(Length::Fill).into()
+        let mut page = column().spacing(if small { 8.0 } else { 14.0 }).width(Length::Fill).height(Length::Fill);
+        if self.size.h >= MODES_BELOW {
+            page = page.push(row().width(Length::Fill).align(Align::Center).push(segmented(["Basic", "Scientific"], Some(self.scientific as usize), |i| Msg::Scientific(i == 1))).push(Space::fill_x()));
+        }
+        container(page.push(display).push(pad)).surface(Surface::Card).padding(if small { 10.0 } else { 16.0 }).width(Length::Fill).height(Length::Fill).into()
     }
 
     fn history_panel(&self) -> Element<Msg> {
@@ -249,16 +279,18 @@ fn main() {
 fn snapshots(dir: std::path::PathBuf) {
     use neo::testing::Harness;
     std::fs::create_dir_all(&dir).expect("create snapshot dir");
-    for (name, scheme, sci) in [("calculator-light", neo_desktop::SchemePref::Light, false), ("calculator-dark", neo_desktop::SchemePref::Dark, true)] {
+    // The last two as they are in small tiles beside other windows.
+    for (name, scheme, sci, size) in [("calculator-light", neo_desktop::SchemePref::Light, false, START), ("calculator-dark", neo_desktop::SchemePref::Dark, true, START), ("calculator-tile", neo_desktop::SchemePref::Light, false, Size::new(300.0, 420.0)), ("calculator-tile-short", neo_desktop::SchemePref::Dark, true, Size::new(460.0, 320.0))] {
         let mut app = Calculator::new();
         app.desktop.appearance.scheme = scheme;
         app.scientific = sci;
+        app.size = size;
         for e in ["1280 × 0.15", "2π × 3^2", "sqrt(2)"] {
             app.input = e.into();
             app.equals();
         }
         app.input = "ans × 100 + 12%".into();
-        let mut h = Harness::new(app, Size::new(760.0, 560.0)).expect("GPU");
+        let mut h = Harness::new(app, size).expect("GPU");
         let path = dir.join(format!("{name}.png"));
         h.save_png(&path, 1.0).expect("write png");
         println!("wrote {}", path.display());
@@ -287,5 +319,23 @@ mod tests {
         assert_eq!(h.app().ans, 28.0);
         h.app_mut().update(Msg::Insert("5"));
         assert_eq!(h.app().input, "5");
+    }
+
+    #[test]
+    fn a_small_tile_keeps_the_keys_and_leaves_the_history_out() {
+        let size = Size::new(260.0, 320.0);
+        let mut app = Calculator::new();
+        app.size = size;
+        let mut h = Harness::new(app, size).expect("GPU");
+        h.type_text("2+2");
+        // The last key, at the bottom right, is =.
+        h.click(neo::Point::new(size.w - 36.0, size.h - 34.0));
+        assert_eq!(h.app().history.first().map(|(_, v)| *v), Some(4.0));
+        // From a small window to a big one, and back, everything is drawn.
+        for size in [Size::new(900.0, 600.0), Size::new(220.0, 280.0)] {
+            h.app_mut().size = size;
+            h.resize(size);
+            h.render(1.0);
+        }
     }
 }
