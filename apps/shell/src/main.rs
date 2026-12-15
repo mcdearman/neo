@@ -2,7 +2,9 @@
 //!
 //! On a Neo session on Linux this is where the shell will grow: the panel,
 //! the dock and the rest. For now it does one job everywhere, which is to
-//! show notifications from other Neo apps. They appear at the top right,
+//! show notifications: from other Neo apps, and on Linux from any app
+//! through the freedesktop.org service, where no other desktop is already
+//! showing them (see [`freedesktop`]). They appear at the top right,
 //! stay for the time set in Settings, and go again. With motion reduced
 //! in Settings they appear and vanish without sliding. One can be put aside
 //! to be shown again later: in ten minutes, an hour, or tomorrow.
@@ -24,6 +26,7 @@ use neo::{Cx, DrawCx, Event, EventCx, Image, Limits, Point, Proxy, Rect, Size, S
 use neo_desktop::Desktop;
 use neo_desktop::notify::{Inbox, Notification};
 
+mod freedesktop;
 mod reminders;
 mod scroll;
 mod windows;
@@ -53,6 +56,14 @@ struct Card {
     choosing: bool,
     /// Shown again after being put aside.
     reminder: bool,
+    /// From an app that is not Neo's, the number it goes by on the bus.
+    bus: Option<u32>,
+    /// What can be done from it besides putting it away, as a key and a
+    /// name, and whether clicking the card itself does something.
+    actions: Vec<(String, String)>,
+    default_action: bool,
+    /// How long it stays, if not as long as Settings says: `None` until put away.
+    lasts: Option<Option<Duration>>,
 }
 
 struct Shell {
@@ -71,6 +82,8 @@ struct Shell {
     hotkeys: Option<GlobalHotKeyManager>,
     tiling_keys: bool,
     tiling: Option<Sender<windows::Action>>,
+    /// Where to tell apps on the bus what became of their notifications.
+    back: Option<Sender<freedesktop::Back>>,
 }
 
 /// A picture read and shrunk off the main thread: its size and pixels.
@@ -96,6 +109,10 @@ enum Msg {
     Poll,
     /// Tiling has been turned on, or off.
     Tiling(bool),
+    /// Word from an app on the bus.
+    Bus(freedesktop::Heard),
+    /// One of a card's actions was chosen, by its key.
+    Act(u64, String),
 }
 
 /// Holds a card `by` pixels to the right of its place, at its full width.
@@ -129,9 +146,22 @@ impl<M: 'static> Widget<M> for Shifted<M> {
 /// Reads a notification's picture and shrinks it to thumbnail size.
 fn thumbnail(path: &std::path::Path) -> Option<Pixels> {
     let picture = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
+    Some(small(picture))
+}
+
+/// Shrinks a picture that came as pixels to thumbnail size.
+fn shrunk(pixels: Pixels) -> Pixels {
+    let (w, h, rgba) = pixels;
+    match image::RgbaImage::from_raw(w, h, rgba) {
+        Some(picture) => small(picture.into()),
+        None => (0, 0, vec![]),
+    }
+}
+
+fn small(picture: image::DynamicImage) -> Pixels {
     let small = if picture.width().max(picture.height()) > THUMB_SIDE { picture.thumbnail(THUMB_SIDE, THUMB_SIDE) } else { picture }.into_rgba8();
     let (w, h) = small.dimensions();
-    Some((w, h, small.into_raw()))
+    (w, h, small.into_raw())
 }
 
 /// Eases a 0 to 1 progress so movement starts fast and settles.
@@ -143,7 +173,7 @@ impl Shell {
     fn new() -> Self {
         // Tests and snapshots keep clear of the reminders that are really set.
         let kept_in = (!cfg!(test)).then(reminders::file);
-        Self { desktop: Desktop::load(), cards: vec![], next_id: 1, now: Instant::now(), screen: Rect::ZERO, reminders: vec![], kept_in, proxy: None, hotkeys: None, tiling_keys: false, tiling: None }
+        Self { desktop: Desktop::load(), cards: vec![], next_id: 1, now: Instant::now(), screen: Rect::ZERO, reminders: vec![], kept_in, proxy: None, hotkeys: None, tiling_keys: false, tiling: None, back: None }
     }
 
     /// Puts a card aside, to be shown again `later` after `wall`.
@@ -185,6 +215,20 @@ impl Shell {
                 }
                 _ => self.show(note, None, true, now),
             }
+        }
+    }
+
+    /// Serves notifications to apps that are not Neo's, where no one else does.
+    fn start_bus(&mut self) {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if let Some(proxy) = self.proxy.clone() {
+            let (to, back) = std::sync::mpsc::channel();
+            self.back = Some(to);
+            std::thread::spawn(move || {
+                if let Err(e) = freedesktop::serve(move |heard| proxy.send(Msg::Bus(heard)), back) {
+                    eprintln!("neo-shell: not showing other apps' notifications: {e}");
+                }
+            });
         }
     }
 
@@ -239,20 +283,59 @@ impl Shell {
     }
 
     fn show(&mut self, note: Notification, pixels: Option<Pixels>, reminder: bool, now: Instant) {
-        let picture = pixels.map(|(w, h, rgba)| Image::new(w, h, rgba));
-        self.cards.push(Card { id: self.next_id, note, picture, born: now, leaving: None, choosing: false, reminder });
+        self.put(Card { id: 0, note, picture: None, born: now, leaving: None, choosing: false, reminder, bus: None, actions: vec![], default_action: false, lasts: None }, pixels, now);
+    }
+
+    /// Puts a card up, its picture made of `pixels`.
+    fn put(&mut self, mut card: Card, pixels: Option<Pixels>, now: Instant) {
+        card.picture = pixels.filter(|(w, h, _)| *w > 0 && *h > 0).map(|(w, h, rgba)| Image::new(w, h, rgba));
+        card.id = self.next_id;
         self.next_id += 1;
+        self.cards.push(card);
         // Too many to show: the oldest that is not already going goes.
         let staying: Vec<usize> = (0..self.cards.len()).filter(|i| self.cards[*i].leaving.is_none()).collect();
-        for i in staying.iter().take(staying.len().saturating_sub(MOST)) {
-            self.cards[*i].leaving = Some(now);
+        for i in staying.iter().take(staying.len().saturating_sub(MOST)).copied().collect::<Vec<_>>() {
+            self.leave(i, freedesktop::Closed::Expired, now);
         }
         self.step(now);
     }
 
+    /// A notification from an app on the bus: a new card, or one already
+    /// up with what it says now, in its place.
+    fn from_bus(&mut self, i: freedesktop::Incoming, now: Instant) {
+        if let Some(c) = self.cards.iter_mut().find(|c| c.bus == Some(i.id) && c.leaving.is_none()) {
+            (c.note, c.actions, c.default_action, c.lasts) = (i.note, i.actions, i.default_action, i.lasts);
+            c.picture = i.pixels.filter(|(w, h, _)| *w > 0 && *h > 0).map(|(w, h, rgba)| Image::new(w, h, rgba));
+            // It stays as long again, without sliding in again.
+            c.born = now.checked_sub(SLIDE_IN).unwrap_or(now);
+            return;
+        }
+        let card = Card { id: 0, note: i.note, picture: None, born: now, leaving: None, choosing: false, reminder: false, bus: Some(i.id), actions: i.actions, default_action: i.default_action, lasts: i.lasts };
+        self.put(card, i.pixels, now);
+    }
+
+    /// Starts the card at `index` leaving, and tells the app that sent it, if it is on the bus.
+    fn leave(&mut self, index: usize, why: freedesktop::Closed, now: Instant) {
+        let Some(c) = self.cards.get_mut(index).filter(|c| c.leaving.is_none()) else { return };
+        c.leaving = Some(now);
+        if let Some(id) = c.bus {
+            self.tell(freedesktop::Back::Closed(id, why));
+        }
+    }
+
+    fn tell(&self, word: freedesktop::Back) {
+        if let Some(back) = &self.back {
+            let _ = back.send(word);
+        }
+    }
+
     fn dismiss(&mut self, id: u64, now: Instant) {
-        if let Some(c) = self.cards.iter_mut().find(|c| c.id == id && c.leaving.is_none()) {
-            c.leaving = Some(now);
+        self.close(id, freedesktop::Closed::Dismissed, now);
+    }
+
+    fn close(&mut self, id: u64, why: freedesktop::Closed, now: Instant) {
+        if let Some(i) = self.cards.iter().position(|c| c.id == id) {
+            self.leave(i, why, now);
         }
         self.step(now);
     }
@@ -262,10 +345,16 @@ impl Shell {
     fn step(&mut self, now: Instant) {
         self.now = now;
         let (stay, out) = (self.stay(), if self.still() { Duration::ZERO } else { SLIDE_OUT });
-        for c in &mut self.cards {
-            if c.leaving.is_none() && !c.choosing && now.saturating_duration_since(c.born) >= stay {
-                c.leaving = Some(now);
-            }
+        let up: Vec<usize> = (0..self.cards.len())
+            .filter(|i| {
+                let c = &self.cards[*i];
+                // One that stays until it is put away has no time to be up.
+                let stays = c.lasts.map_or(Some(stay), |l| l.map(|l| l + SLIDE_IN));
+                c.leaving.is_none() && !c.choosing && stays.is_some_and(|stays| now.saturating_duration_since(c.born) >= stays)
+            })
+            .collect();
+        for i in up {
+            self.leave(i, freedesktop::Closed::Expired, now);
         }
         self.cards.retain(|c| c.leaving.is_none_or(|l| now.saturating_duration_since(l) < out));
     }
@@ -306,7 +395,11 @@ impl Shell {
             // Written as a link where clicking the card opens the file.
             words = words.push(text(c.note.body.clone()).role(TextRole::Caption).tone(if c.note.open.is_some() { Tone::Accent } else { Tone::Muted }).no_wrap());
         }
-        if c.note.reveal.is_some() && !c.choosing {
+        if !c.actions.is_empty() && !c.choosing {
+            // Two at the most: the card has room for no more.
+            let buttons = c.actions.iter().take(2).fold(row().spacing(4.0), |r, (key, name)| r.push(Button::new(text(name.clone()).role(TextRole::Caption).no_wrap()).kind(ButtonKind::Ghost).padding([8.0, 3.0]).radius(6.0).on_press(Msg::Act(c.id, key.clone()))));
+            words = words.push(Space::new(0.0, 4.0)).push(buttons);
+        } else if c.note.reveal.is_some() && !c.choosing {
             let link = row().spacing(5.0).align(Align::Center).push(icon(icons::FOLDER_OPEN).size(13.0)).push(text("Show in Files").role(TextRole::Caption));
             words = words.push(Space::new(0.0, 4.0)).push(Button::new(link).kind(ButtonKind::Ghost).padding([8.0, 3.0]).radius(6.0).on_press(Msg::Reveal(c.id)));
         }
@@ -319,7 +412,13 @@ impl Shell {
         let inside: Element<Msg> = container(body).height(CARD_H - 40.0).align_y(Align::Center).into();
         // The card itself opens the file, anywhere its buttons are not.
         let id = c.id;
-        let inside = if c.note.open.is_some() && !c.choosing { mouse_area(inside).on_press(move || Msg::Open(id)).into() } else { inside };
+        let inside = if c.note.open.is_some() && !c.choosing {
+            mouse_area(inside).on_press(move || Msg::Open(id)).into()
+        } else if c.default_action && !c.choosing {
+            mouse_area(inside).on_press(move || Msg::Act(id, "default".into())).into()
+        } else {
+            inside
+        };
         container(neo_desktop::ui::sheet(inside, CARD_W)).height(CARD_H).into()
     }
 }
@@ -376,6 +475,7 @@ impl App for Shell {
         });
         // Tests must not move this computer's windows about, or turn its scrolling round.
         if !cfg!(test) {
+            self.start_bus();
             self.start_tiling();
             std::thread::spawn(scroll::run);
             // What is on this computer's disks, by name: kept up to date
@@ -437,6 +537,18 @@ impl App for Shell {
                 self.desktop.poll();
             }
             Msg::Tiling(on) => self.bind_tiling_keys(on),
+            Msg::Bus(freedesktop::Heard::Notify(incoming)) => self.from_bus(incoming, now),
+            Msg::Bus(freedesktop::Heard::Close(bus)) => {
+                if let Some(id) = self.cards.iter().find(|c| c.bus == Some(bus) && c.leaving.is_none()).map(|c| c.id) {
+                    self.close(id, freedesktop::Closed::Asked, now);
+                }
+            }
+            Msg::Act(id, key) => {
+                if let Some(bus) = self.cards.iter().find(|c| c.id == id).and_then(|c| c.bus) {
+                    self.tell(freedesktop::Back::Action(bus, key));
+                }
+                self.dismiss(id, now);
+            }
         }
     }
 
@@ -538,6 +650,17 @@ fn snapshots(dir: PathBuf) {
         h.save_png(&path, 2.0).expect("write png");
         println!("wrote {}", path.display());
     }
+    // One from an app that is not Neo's, with its actions.
+    let mut app = Shell::new();
+    let start = Instant::now();
+    let note = Notification::new("Ann Lee", "Are we still on for lunch at one?");
+    app.from_bus(freedesktop::Incoming { id: 1, note, pixels: Some(sample_pixels()), actions: vec![("reply".into(), "Reply".into()), ("mute".into(), "Mute conversation".into())], default_action: true, lasts: None }, start);
+    app.step(start + SLIDE_IN);
+    let size = app.size();
+    let mut h = Harness::new(app, size).expect("GPU");
+    let path = dir.join("shell-notification-other-app.png");
+    h.save_png(&path, 2.0).expect("write png");
+    println!("wrote {}", path.display());
 }
 
 #[cfg(test)]
@@ -568,6 +691,40 @@ mod tests {
         assert!(s.cards[0].leaving.is_some(), "then it starts to leave");
         s.step(t + Duration::from_secs(5) + SLIDE_OUT);
         assert!(s.cards.is_empty() && !s.window_state().visible, "and is gone once it has slid out");
+    }
+
+    #[test]
+    fn another_apps_notification_is_replaced_closed_and_answered() {
+        use freedesktop::{Back, Closed, Heard, Incoming};
+        let (mut s, t) = shell();
+        let (to, back) = std::sync::mpsc::channel();
+        s.back = Some(to);
+        let incoming = |id, title: &str, lasts| Incoming { id, note: note(title), pixels: None, actions: vec![("reply".into(), "Reply".into())], default_action: true, lasts };
+        s.update(Msg::Bus(Heard::Notify(incoming(7, "Ann", None))));
+        s.update(Msg::Bus(Heard::Notify(incoming(7, "Ann, again", None))));
+        assert_eq!((s.cards.len(), s.cards[0].note.title.as_str()), (1, "Ann, again"), "the same card, saying something new");
+        // Its time comes as any other's does, and the app hears so.
+        s.step(Instant::now() + Duration::from_secs(6));
+        assert_eq!(back.try_recv(), Ok(Back::Closed(7, Closed::Expired)));
+        // One that stays until put away stays; an action is passed on, and puts it away.
+        s.from_bus(incoming(8, "Call", Some(None)), t);
+        s.step(t + Duration::from_secs(600));
+        let card = s.cards.iter().find(|c| c.bus == Some(8)).expect("still there");
+        assert!(card.leaving.is_none());
+        let id = card.id;
+        s.update(Msg::Act(id, "reply".into()));
+        assert_eq!(back.try_iter().collect::<Vec<_>>(), [Back::Action(8, "reply".into()), Back::Closed(8, Closed::Dismissed)]);
+        // The app can take one back; Neo's own are nothing to the bus.
+        s.from_bus(incoming(9, "Gone soon", None), t);
+        s.update(Msg::Bus(Heard::Close(9)));
+        s.add(note("Neo's own"), None, t);
+        let own = s.cards.last().unwrap().id;
+        s.dismiss(own, t);
+        assert_eq!(back.try_iter().collect::<Vec<_>>(), [Back::Closed(9, Closed::Asked)]);
+        // Its buttons are drawn.
+        s.from_bus(incoming(10, "With buttons", Some(None)), t);
+        let mut h = neo::testing::Harness::new(s, Size::new(CARD_W + MARGIN * 2.0, 400.0)).expect("a GPU adapter is required for these tests");
+        h.render(1.0);
     }
 
     #[test]
