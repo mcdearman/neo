@@ -183,6 +183,9 @@ struct Settings {
     /// Whether the Windows page follows what NeoShell is doing. Not in a
     /// picture of the page, which is of what it was given to show.
     follows: bool,
+    /// Whether this is Neo's own desktop session, which starts some of
+    /// the background apps and draws the desktop picture itself.
+    neo_session: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -340,6 +343,7 @@ impl Settings {
             has_trackpad: cfg!(test) || pointing::has_trackpad(),
             scroller: None,
             follows: !cfg!(test),
+            neo_session: !cfg!(test) && neo_desktop::autostart::neo_session(),
         }
     }
 
@@ -1370,7 +1374,10 @@ impl Settings {
             .map(|(i, item)| {
                 // In tests every app is taken to be there, so the page does not turn on what is installed here.
                 let installed = cfg!(test) || item.installed().is_some();
-                let control: Element<Msg> = if installed { toggle(self.starting[i], move |on| Msg::Starting(i, on)).into() } else { text("Not installed").role(TextRole::Caption).tone(Tone::Faint).into() };
+                // Neo's own session starts these with the compositor, whatever is set here.
+                let control: Element<Msg> = if self.neo_session && neo_desktop::autostart::session_starts(item.id) {
+                    text("With the desktop").role(TextRole::Caption).tone(Tone::Muted).into()
+                } else if installed { toggle(self.starting[i], move |on| Msg::Starting(i, on)).into() } else { text("Not installed").role(TextRole::Caption).tone(Tone::Faint).into() };
                 setting(item.name, item.what, control)
             })
             .collect();

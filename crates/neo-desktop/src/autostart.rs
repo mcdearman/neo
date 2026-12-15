@@ -4,6 +4,11 @@
 //! - Linux: a desktop entry in `~/.config/autostart`, which GNOME, KDE and
 //!   other freedesktop.org sessions run.
 //! - Windows: a value under the user's `Run` registry key.
+//!
+//! Neo's own desktop session on Linux starts the apps it is made of itself
+//! (see [`SESSION_STARTS`]). Their startup items are for other desktops
+//! only: the entry says `NotShowIn=Neo;`, and in a Neo session the apps
+//! do not add one.
 
 use std::path::Path;
 #[cfg(unix)]
@@ -17,6 +22,31 @@ pub struct Entry<'a> {
     pub name: &'a str,
     pub program: &'a Path,
     pub args: &'a [&'a str],
+}
+
+/// The apps that Neo's own session starts with the compositor: the
+/// search, the notifications and the bar. Started again from a startup
+/// item there would make two of each.
+pub const SESSION_STARTS: [&str; 3] = ["org.neo.Launcher", "org.neo.Shell", "org.neo.Bar"];
+
+/// Whether this app is one Neo's session starts itself.
+pub fn session_starts(id: &str) -> bool {
+    SESSION_STARTS.contains(&id)
+}
+
+/// Whether this is Neo's own desktop session: `XDG_CURRENT_DESKTOP` names
+/// Neo, or the compositor has said where it listens.
+pub fn neo_session() -> bool {
+    if !cfg!(all(unix, not(target_os = "macos"))) {
+        return false;
+    }
+    let var = |name| std::env::var(name).unwrap_or_default();
+    names_neo(&var("XDG_CURRENT_DESKTOP")) || !var("NEO_SOCKET").is_empty()
+}
+
+/// `XDG_CURRENT_DESKTOP` is a list split by colons, such as `Neo:GNOME`.
+fn names_neo(desktops: &str) -> bool {
+    desktops.split(':').any(|d| d.trim().eq_ignore_ascii_case("neo"))
 }
 
 #[cfg(unix)]
@@ -53,7 +83,8 @@ fn contents(e: &Entry) -> String {
         // Desktop entries quote arguments with double quotes.
         let quote = |a: &str| format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\""));
         let exec: Vec<String> = std::iter::once(program.as_ref()).chain(e.args.iter().copied()).map(quote).collect();
-        format!("[Desktop Entry]\nType=Application\nName={}\nExec={}\nX-GNOME-Autostart-enabled=true\nNoDisplay=true\n", e.name, exec.join(" "))
+        let elsewhere = if session_starts(e.id) { "NotShowIn=Neo;\n" } else { "" };
+        format!("[Desktop Entry]\nType=Application\nName={}\nExec={}\nX-GNOME-Autostart-enabled=true\nNoDisplay=true\n{elsewhere}", e.name, exec.join(" "))
     }
 }
 
@@ -139,6 +170,28 @@ pub fn enable(e: &Entry) -> std::io::Result<()> {
     }
 }
 
+/// Keeps an app starting at login the way it describes itself in `e`,
+/// unless the user has said it is not to, in Settings or in `neo.toml`.
+/// It is what the background apps call when they start.
+///
+/// In Neo's own session, an app the session starts itself adds no startup
+/// item: it only brings one that is there up to date, which another
+/// desktop's session still runs.
+pub fn keep(e: &Entry, wanted: bool) -> std::io::Result<()> {
+    let wanted = wanted && !declined(e.id);
+    if !wanted {
+        return disable(e);
+    }
+    if is_enabled(e) {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    if neo_session() && session_starts(e.id) && !file(e.id).exists() {
+        return Ok(());
+    }
+    enable(e)
+}
+
 /// Stops the app starting at login. Succeeds if it was not set to.
 pub fn disable(e: &Entry) -> std::io::Result<()> {
     #[cfg(unix)]
@@ -164,6 +217,23 @@ mod tests {
     fn apps_turned_off_at_login_are_noted() {
         assert_eq!(declined_in("org.neo.Shell = false\norg.neo.Launcher=true\n\n org.neo.Apollo = false \nnonsense\n"), ["org.neo.Shell", "org.neo.Apollo"]);
         assert_eq!(declined_in(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn neo_is_found_among_the_desktops() {
+        assert!(names_neo("Neo") && names_neo("GNOME:neo") && names_neo(" NEO "));
+        assert!(!names_neo("") && !names_neo("GNOME") && !names_neo("Neon:KDE"));
+    }
+
+    #[test]
+    fn what_neos_session_starts_is_started_by_others_alone() {
+        let entry = |id| Entry { id, name: "X", program: Path::new("/usr/bin/x"), args: &[] };
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        assert!(contents(&entry("org.neo.Shell")).ends_with("NotShowIn=Neo;\n"));
+        assert!(contents(&entry("org.neo.Launcher")).contains("NotShowIn=Neo;"));
+        assert!(!contents(&entry("org.neo.Recorder")).contains("NotShowIn"), "NeoCap is not started by the session");
     }
 
     #[test]

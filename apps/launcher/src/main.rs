@@ -372,25 +372,19 @@ impl App for Launcher {
 }
 
 /// Keeps the launcher starting at login, for an installed copy, so the
-/// shortcut works after a restart. `launcher.conf` can turn it off with
-/// `launch-at-startup = false`.
+/// shortcut works after a restart: on other desktops, since Neo's own
+/// session starts it with the compositor. `launcher.conf` can turn it off
+/// with `launch-at-startup = false`.
 fn keep_at_startup() {
     let installed = std::env::current_exe().is_ok_and(|p| !p.components().any(|c| c.as_os_str() == "target"));
     if !installed {
         return;
     }
-    // Turned off in `launcher.conf`, or in Settings.
+    // Turned off in `launcher.conf`; Settings and `neo.toml` are asked by `keep`.
     let old = std::fs::read_to_string(neo_desktop::config_dir().join("launcher.conf")).unwrap_or_default().lines().any(|l| l.replace(' ', "") == "launch-at-startup=false");
-    let wanted = !old && neo_desktop::config::File::app("neo-launcher").flag(&["launch-at-startup"]) != Some(false) && !neo_desktop::autostart::declined("org.neo.Launcher");
+    let wanted = !old && neo_desktop::config::File::app("neo-launcher").flag(&["launch-at-startup"]) != Some(false);
     let Ok(program) = std::env::current_exe() else { return };
-    let entry = neo_desktop::autostart::Entry { id: "org.neo.Launcher", name: "Launcher", program: &program, args: &["--hidden"] };
-    let _ = if !wanted {
-        neo_desktop::autostart::disable(&entry)
-    } else if !neo_desktop::autostart::is_enabled(&entry) {
-        neo_desktop::autostart::enable(&entry)
-    } else {
-        Ok(())
-    };
+    let _ = neo_desktop::autostart::keep(&neo_desktop::autostart::Entry { id: "org.neo.Launcher", name: "Launcher", program: &program, args: &["--hidden"] }, wanted);
 }
 
 fn main() {

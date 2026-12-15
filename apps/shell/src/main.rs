@@ -456,16 +456,13 @@ fn tiling_keys() -> [(HotKey, windows::Action); 10] {
 }
 
 /// Keeps NeoShell starting at login, for an installed copy, so that
-/// notifications have somewhere to go.
+/// notifications have somewhere to go: on other desktops, since Neo's
+/// own session starts it with the compositor.
 fn keep_at_startup() {
     let installed = std::env::current_exe().is_ok_and(|p| !p.components().any(|c| c.as_os_str() == "target"));
     let Ok(program) = std::env::current_exe() else { return };
-    let entry = neo_desktop::autostart::Entry { id: "org.neo.Shell", name: "NeoShell", program: &program, args: &[] };
-    // Unless the user has said that it is not to, in Settings or in `neo.toml`.
-    match (installed, neo_desktop::autostart::declined(entry.id), neo_desktop::autostart::is_enabled(&entry)) {
-        (true, false, false) => drop(neo_desktop::autostart::enable(&entry)),
-        (true, true, true) => drop(neo_desktop::autostart::disable(&entry)),
-        _ => {}
+    if installed {
+        let _ = neo_desktop::autostart::keep(&neo_desktop::autostart::Entry { id: "org.neo.Shell", name: "NeoShell", program: &program, args: &[] }, true);
     }
 }
 
