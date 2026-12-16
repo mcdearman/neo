@@ -176,8 +176,57 @@ pub(crate) fn settings_panel<M: Clone + 'static>(desktop: &Desktop, view: Elemen
         rows = rows.push(e);
     }
     rows = rows.push(setting("Glass window", help, toggle(desktop.prefs.glass, move |on| glass(DesktopMsg::Glass(on)))));
+    for row in update_rows(desktop, wrap) {
+        rows = rows.push(row);
+    }
     if let Some(e) = &desktop.error {
         rows = rows.push(notice(Tone::Bad, e.clone()));
     }
     modal(view, rows, 480.0, close)
+}
+
+/// The settings every app has for keeping itself up to date: the channel
+/// it follows, whether updates are installed when it starts, and where
+/// things stand, with the button that takes the next step.
+fn update_rows<M: Clone + 'static>(desktop: &Desktop, wrap: impl Fn(DesktopMsg) -> M + Clone + 'static) -> Vec<Element<M>> {
+    use crate::update::{Channel, Status};
+    let status = &desktop.update;
+    let pick = wrap.clone();
+    let channel = segmented(Channel::ALL.map(Channel::name), Channel::ALL.iter().position(|c| *c == desktop.prefs.channel), move |i| pick(DesktopMsg::Channel(Channel::ALL[i])));
+    let help = match desktop.prefs.channel {
+        Channel::Stable => "Released versions. Nightly is built from the newest work every night, and can break.",
+        Channel::Nightly => "Built from the newest work every night: new things first, and now and then something broken.",
+    };
+    let mut rows = vec![Divider::horizontal().into(), setting("Updates", help, channel)];
+    if matches!(status, Status::Off(_)) {
+        rows.push(text(status.describe("the app")).role(TextRole::Caption).tone(Tone::Muted).into());
+        return rows;
+    }
+    let auto = wrap.clone();
+    rows.push(setting("Install updates on startup", "Otherwise a notification says when there is one, and it is installed from here.", toggle(desktop.prefs.auto_update, move |on| auto(DesktopMsg::AutoUpdate(on)))));
+    let (label, message) = match status {
+        Status::Available(_) => ("Install", Some(DesktopMsg::InstallUpdate)),
+        Status::Installed(_) => ("Restart", Some(DesktopMsg::Restart)),
+        Status::Checking | Status::Installing(_) => ("Check Now", None),
+        _ => ("Check Now", Some(DesktopMsg::CheckForUpdates)),
+    };
+    let mut step = button(label).kind(if message.is_some() && label != "Check Now" { ButtonKind::Accent } else { ButtonKind::Raised });
+    if let Some(m) = message {
+        step = step.on_press(wrap(m));
+    }
+    let tone = match status {
+        Status::Failed(_) => Tone::Bad,
+        Status::Available(_) | Status::Installed(_) => Tone::Accent,
+        _ => Tone::Muted,
+    };
+    rows.push(
+        row()
+            .spacing(16.0)
+            .align(Align::Center)
+            .width(Length::Fill)
+            .push(container(text(status.describe("the app")).role(TextRole::Caption).tone(tone)).width(Length::Fill))
+            .push(step)
+            .into(),
+    );
+    rows
 }

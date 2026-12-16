@@ -1598,7 +1598,7 @@ mod tests {
         assert!(h.app().desktop.settings_open);
         h.type_text("zzz");
         assert_eq!(lines(&h), before, "typing does not reach the file behind the panel");
-        h.click(Point::new(700.0, 700.0));
+        h.click(Point::new(100.0, 700.0));
         assert!(!h.app().desktop.settings_open, "a click outside the panel closes it");
         h.key(Key::Character(",".into()), cmd);
         h.key(Key::Escape, Modifiers::default());

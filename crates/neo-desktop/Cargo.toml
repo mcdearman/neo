@@ -4,8 +4,11 @@ description = "Shared pieces of the Neo desktop apps: appearance settings, file 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 neo.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 toml_edit = "0.22"
+flate2 = "1"
+sha2 = "0.10"

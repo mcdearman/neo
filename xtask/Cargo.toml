@@ -9,3 +9,6 @@ publish = false
 [dependencies]
 neo-theme.workspace = true
 armature-render.workspace = true
+neo-desktop.workspace = true
+flate2 = "1"
+sha2 = "0.10"

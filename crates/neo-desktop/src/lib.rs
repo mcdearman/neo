@@ -36,6 +36,7 @@ pub mod pointing;
 mod prefs;
 pub mod tiling;
 pub mod ui;
+pub mod update;
 
 pub use appearance::{Appearance, SchemePref, config_dir};
 pub use prefs::AppPrefs;
@@ -55,6 +56,14 @@ pub enum DesktopMsg {
     CloseSettings,
     /// Whether this app's window is glass when the desktop's windows are.
     Glass(bool),
+    /// Which releases this app updates itself from.
+    Channel(update::Channel),
+    /// Whether updates are installed when the app starts, or only told of.
+    AutoUpdate(bool),
+    CheckForUpdates,
+    InstallUpdate,
+    /// Starts the app again, to run an update that was installed.
+    Restart,
 }
 
 /// The settings an app follows: the desktop-wide appearance, reloaded when
@@ -70,6 +79,8 @@ pub struct Desktop {
     pub settings_open: bool,
     /// Why the last change could not be saved, if it could not.
     pub error: Option<String>,
+    /// Where keeping this app up to date stands, as of the last poll.
+    pub update: update::Status,
 }
 
 impl Default for Desktop {
@@ -85,7 +96,7 @@ impl Desktop {
 
     /// As [`load`](Self::load), keeping this app's own settings in `path`.
     pub fn with_prefs_file(path: PathBuf) -> Self {
-        Self { appearance: Appearance::load(), stamp: Appearance::modified(), prefs: AppPrefs::load(&path), prefs_stamp: AppPrefs::modified(&path), prefs_path: path, settings_open: false, error: None }
+        Self { appearance: Appearance::load(), stamp: Appearance::modified(), prefs: AppPrefs::load(&path), prefs_stamp: AppPrefs::modified(&path), prefs_path: path, settings_open: false, error: None, update: update::status() }
     }
 
     /// The theme for this app: the user's appearance settings, without
@@ -120,7 +131,20 @@ impl Desktop {
             changed |= next != self.prefs;
             self.prefs = next;
         }
+        // Looks for updates when the app starts, when its channel
+        // changes, and now and then after.
+        update::tick(&AppPrefs::app_name(), self.prefs.channel, self.prefs.auto_update);
+        let status = update::status();
+        if status != self.update {
+            self.update = status;
+            changed = true;
+        }
         changed
+    }
+
+    fn save_prefs(&mut self) {
+        self.error = self.prefs.save(&self.prefs_path).err().map(|e| format!("Could not save this setting: {e}"));
+        self.prefs_stamp = AppPrefs::modified(&self.prefs_path);
     }
 
     /// Carries out a [`DesktopMsg`]. Returns true if how the app looks changed.
@@ -131,10 +155,29 @@ impl Desktop {
             DesktopMsg::CloseSettings => self.settings_open = false,
             DesktopMsg::Glass(on) => {
                 self.prefs.glass = on;
-                self.error = self.prefs.save(&self.prefs_path).err().map(|e| format!("Could not save this setting: {e}"));
-                self.prefs_stamp = AppPrefs::modified(&self.prefs_path);
+                self.save_prefs();
                 return true;
             }
+            DesktopMsg::Channel(channel) => {
+                self.prefs.channel = channel;
+                self.save_prefs();
+                // Looks at the new channel at once.
+                update::check_now(&AppPrefs::app_name(), channel);
+                self.update = update::status();
+            }
+            DesktopMsg::AutoUpdate(on) => {
+                self.prefs.auto_update = on;
+                self.save_prefs();
+            }
+            DesktopMsg::CheckForUpdates => {
+                update::check_now(&AppPrefs::app_name(), self.prefs.channel);
+                self.update = update::status();
+            }
+            DesktopMsg::InstallUpdate => {
+                update::install_now(&AppPrefs::app_name(), self.prefs.channel);
+                self.update = update::status();
+            }
+            DesktopMsg::Restart => update::restart(),
         }
         false
     }

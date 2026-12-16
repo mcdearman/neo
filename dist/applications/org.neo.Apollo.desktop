@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Apollo
+GenericName=Assistant
+Comment=Neo's assistant, which remembers what is in your files and answers from them
+Exec=neo-apollo
+Icon=org.neo.Apollo
+Terminal=false
+Categories=Utility;
+Keywords=assistant;ask;search;memory;ai;
+StartupNotify=true
+StartupWMClass=org.neo.Apollo

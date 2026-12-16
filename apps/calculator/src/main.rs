@@ -263,6 +263,18 @@ fn snapshots(dir: std::path::PathBuf) {
         h.save_png(&path, 1.0).expect("write png");
         println!("wrote {}", path.display());
     }
+    // The settings every app has, with a nightly waiting to be installed.
+    use neo_desktop::update::{Channel, Release, Status};
+    let mut app = Calculator::new();
+    app.desktop.appearance.scheme = neo_desktop::SchemePref::Dark;
+    app.desktop.settings_open = true;
+    app.desktop.prefs.channel = Channel::Nightly;
+    app.desktop.prefs.auto_update = false;
+    app.desktop.update = Status::Available(Release { channel: Channel::Nightly, version: "0.1.0".into(), commit: "8e355241c0ffee".into(), date: "2026-12-16T03:12:00Z".into(), assets: vec![] });
+    let mut h = Harness::new(app, Size::new(760.0, 560.0)).expect("GPU");
+    let path = dir.join("calculator-settings.png");
+    h.save_png(&path, 1.0).expect("write png");
+    println!("wrote {}", path.display());
 }
 
 #[cfg(test)]

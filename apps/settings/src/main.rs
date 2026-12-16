@@ -4,7 +4,8 @@
 //! Appearance and accessibility are saved to the shared appearance file
 //! straight away, and every running Neo app restyles itself to match. The
 //! desktop picture and the volume are the system's, changed through it.
-//! Startup says which of Neo's background apps start at login.
+//! Startup says which of Neo's background apps start at login, and
+//! Updates which channel, stable or nightly, each app updates itself from.
 //!
 //!     cargo run -p neo-settings
 //!     cargo run -p neo-settings -- --snapshot target/snapshots
@@ -28,6 +29,7 @@ mod color;
 mod network;
 mod sound;
 mod startup;
+mod updates;
 mod wallpaper;
 mod windowing;
 
@@ -42,13 +44,14 @@ enum Page {
     Mouse,
     Notifications,
     Startup,
+    Updates,
     Shortcuts,
     Accessibility,
     About,
 }
 
 impl Page {
-    const ALL: [Page; 12] = [Page::Appearance, Page::Windows, Page::Sound, Page::Network, Page::Bluetooth, Page::Trackpad, Page::Mouse, Page::Notifications, Page::Startup, Page::Shortcuts, Page::Accessibility, Page::About];
+    const ALL: [Page; 13] = [Page::Appearance, Page::Windows, Page::Sound, Page::Network, Page::Bluetooth, Page::Trackpad, Page::Mouse, Page::Notifications, Page::Startup, Page::Updates, Page::Shortcuts, Page::Accessibility, Page::About];
 
     fn name(self) -> &'static str {
         match self {
@@ -61,6 +64,7 @@ impl Page {
             Page::Mouse => "Mouse",
             Page::Notifications => "Notifications",
             Page::Startup => "Startup",
+            Page::Updates => "Updates",
             Page::Shortcuts => "Shortcuts",
             Page::Accessibility => "Accessibility",
             Page::About => "About",
@@ -78,6 +82,7 @@ impl Page {
             Page::Mouse => icons::MOUSE,
             Page::Notifications => icons::BELL,
             Page::Startup => icons::ROCKET,
+            Page::Updates => icons::CLOUD_DOWNLOAD,
             Page::Shortcuts => icons::KEYBOARD,
             Page::Accessibility => icons::ACCESSIBILITY,
             Page::About => icons::LAPTOP,
@@ -149,6 +154,8 @@ struct Settings {
     bluetooth: Option<bluetooth::Bluetooth>,
     /// Which of the background apps start at login, as last looked.
     starting: [bool; 4],
+    /// The channel each app updates itself from, in the order of `updates::APPS`.
+    channels: Vec<neo_desktop::update::Channel>,
     /// What came of sending a notification to try them.
     tried: Option<(Tone, String)>,
     /// How windows are laid out, and what NeoShell says of doing it:
@@ -228,6 +235,9 @@ enum Msg {
     OpenMonitor,
     /// Whether one of the background apps starts at login.
     Starting(usize, bool),
+    /// The channel of the app at this place in `updates::APPS`, or of every app.
+    AppChannel(usize, neo_desktop::update::Channel),
+    AllChannels(neo_desktop::update::Channel),
     /// Send a notification, to see how they look.
     TryNotification,
     StartShell,
@@ -298,6 +308,7 @@ impl Settings {
             network: None,
             bluetooth: None,
             starting: [false; 4],
+            channels: vec![],
             tried: None,
             windowing: Windowing::load(),
             tiler: None,
@@ -341,6 +352,7 @@ impl Settings {
             }
             Page::Network | Page::Bluetooth => self.ask(self.page, 0),
             Page::Startup => self.starting = if cfg!(test) { self.starting } else { startup::ITEMS.map(|item| item.on()) },
+            Page::Updates => self.channels = updates::read(),
             Page::Notifications => self.tried = None,
             // Whether NeoShell may move windows, which is asked for here.
             Page::Accessibility => self.update(Msg::WindowTick),
@@ -602,6 +614,14 @@ impl App for Settings {
                     }
                 }
             }
+            Msg::AppChannel(i, channel) => match updates::set(i, channel) {
+                Ok(()) => (self.channels, self.error) = (updates::read(), None),
+                Err(e) => self.error = Some(e),
+            },
+            Msg::AllChannels(channel) => {
+                self.error = (0..updates::APPS.len()).map(|i| updates::set(i, channel)).find_map(Result::err);
+                self.channels = updates::read();
+            }
             Msg::TryNotification => {
                 let seconds = self.desktop.appearance.notification_seconds;
                 let sent = cfg!(test) || neo_desktop::notify::Notification::new("This is a notification", format!("It stays for {seconds:.0} seconds, then goes on its own.")).send();
@@ -787,6 +807,7 @@ impl Settings {
             Page::Mouse => self.pointing_page(false),
             Page::Notifications => self.notifications(),
             Page::Startup => self.startup_page(),
+            Page::Updates => self.updates_page(),
             Page::Shortcuts => self.shortcuts(),
             Page::Accessibility => self.accessibility(),
             Page::About => self.about(),
@@ -1164,6 +1185,32 @@ impl Settings {
         column().spacing(18.0).width(Length::Fill).push(group(rows)).push(text("These are the apps that work from the background, so each is of use only while it is running. One turned off here stays off; it can still be opened by hand.").role(TextRole::Caption).tone(Tone::Muted).width(Length::Fill)).into()
     }
 
+    fn updates_page(&self) -> Element<Msg> {
+        use neo_desktop::update::{Build, Channel};
+        let names = Channel::ALL.map(Channel::name);
+        let pick = |current: Option<Channel>| Channel::ALL.iter().position(|c| Some(*c) == current);
+        let all = self.channels.first().copied().filter(|first| self.channels.iter().all(|c| c == first));
+        let every = setting("Every app", "Sets the channel of all of them at once.", segmented(names, pick(all), |i| Msg::AllChannels(Channel::ALL[i])));
+        let rows = updates::APPS
+            .iter()
+            .enumerate()
+            .map(|(i, (_, name))| row().spacing(16.0).align(Align::Center).width(Length::Fill).push(text(*name).role(TextRole::Strong).width(Length::Fill)).push(segmented(names, pick(self.channels.get(i).copied()), move |c| Msg::AppChannel(i, Channel::ALL[c]))).into())
+            .collect();
+        let build = Build::current();
+        let this = match build.channel {
+            Some(channel) => format!("This copy of Settings is {}, from the {} channel.", build.label(), channel.key()),
+            None => "This copy of Settings is a build of your own, which does not update itself.".to_owned(),
+        };
+        column()
+            .spacing(18.0)
+            .width(Length::Fill)
+            .push(text("Each app looks for a newer release on its channel when it starts, installs it, and runs it from the next time it opens. While it runs it looks again every few hours, and a notification says when there is something new. Stable is Neo's released versions; Nightly is built every night from the newest work, and can break.").role(TextRole::Caption).tone(Tone::Muted).width(Length::Fill))
+            .push(group(vec![every]))
+            .push(group(rows))
+            .push(text(format!("{this} Whether an app installs updates when it starts, or only says there is one, is in its own settings (⌘, or Ctrl+,).")).role(TextRole::Caption).tone(Tone::Muted).width(Length::Fill))
+            .into()
+    }
+
     fn shortcuts(&self) -> Element<Msg> {
         let mac = cfg!(target_os = "macos");
         let key = |mac_keys: &str, other: &str| if mac { mac_keys.to_owned() } else { other.to_owned() };
@@ -1224,6 +1271,7 @@ fn snapshots(dir: std::path::PathBuf) {
         ("settings-network", Page::Network, SchemePref::Light),
         ("settings-bluetooth", Page::Bluetooth, SchemePref::Dark),
         ("settings-startup", Page::Startup, SchemePref::Dark),
+        ("settings-updates", Page::Updates, SchemePref::Light),
         ("settings-shortcuts", Page::Shortcuts, SchemePref::Light),
         ("settings-windows", Page::Windows, SchemePref::Dark),
     ] {
@@ -1324,7 +1372,7 @@ mod tests {
             h.render(1.0);
         }
         let mut settings = std::mem::replace(h.app_mut(), Settings::new());
-        assert_eq!(Page::ALL.len(), 12);
+        assert_eq!(Page::ALL.len(), 13);
 
         // The trackpad and the mouse: the one follows the fingers and the other does not, until set otherwise.
         settings.update(Msg::Page(Page::Trackpad));
@@ -1486,6 +1534,15 @@ mod tests {
         settings.update(Msg::Starting(1, true));
         settings.update(Msg::Starting(9, true));
         assert_eq!(settings.starting, [false, true, false, false]);
+        // Updates: each app's channel is its own, and Every app sets them all.
+        settings.update(Msg::Page(Page::Updates));
+        assert!(settings.channels.iter().all(|c| *c == neo_desktop::update::Channel::Stable), "stable to begin with");
+        settings.update(Msg::AppChannel(0, neo_desktop::update::Channel::Nightly));
+        assert_eq!(neo_desktop::AppPrefs::load(&neo_desktop::AppPrefs::path_for("neo-files")).channel, neo_desktop::update::Channel::Nightly, "written where Files reads it");
+        assert_eq!(&settings.channels[..2], [neo_desktop::update::Channel::Nightly, neo_desktop::update::Channel::Stable]);
+        settings.update(Msg::AllChannels(neo_desktop::update::Channel::Nightly));
+        assert!(settings.error.is_none() && settings.channels.iter().all(|c| *c == neo_desktop::update::Channel::Nightly));
+        settings.update(Msg::AllChannels(neo_desktop::update::Channel::Stable));
         settings.update(Msg::Page(Page::Notifications));
         settings.update(Msg::NotificationSeconds(9.0));
         settings.update(Msg::TryNotification);
