@@ -5,13 +5,13 @@ what they share, under a GitHub organization.
     tools/split.py --org ORG                 # make them in target/split, and check each builds
     tools/split.py --org ORG --push          # and push each to github.com/ORG/<name>
 
-The shared repository, `neo`, has the toolkit (`neo`, `neo-theme`), the
+The shared repository, `toolkit` unless `--shared` names it otherwise, has the toolkit (`neo`, `neo-theme`), the
 shared parts of the desktop with the updater (`neo-desktop`), the terminal
 widget NeoTerm and NeoCode share (`neo-term`) and the project tasks
 (`neo-xtask`). It is tagged `v<version>`. Each app's repository has the
 app at its root, its icons and desktop entry, a small `xtask` that hands
 the app to `neo-xtask`, and its own release workflow; it takes the shared
-crates from github.com/ORG/neo at that tag, so moving an app to a newer
+crates from github.com/ORG/toolkit at that tag, so moving an app to a newer
 toolkit is changing the tag in its Cargo.toml. Apollo keeps
 `neo-apollo-core`, which nothing else uses, in its own repository.
 
@@ -50,6 +50,9 @@ APPS = [
 ]
 
 SHARED = ["neo", "neo-theme", "neo-desktop", "neo-term", "neo-xtask"]
+
+# The shared repository's name, set by --shared.
+SHARED_NAME = "toolkit"
 
 # What else an app's repository has of this one.
 EXTRA = {
@@ -120,7 +123,7 @@ GITIGNORE = "/target\n.DS_Store\n/.cargo/local.toml\n"
 
 
 def shared_repo(out, org, tag):
-    dest = out / "neo"
+    dest = out / SHARED_NAME
     filtered_clone(dest, [f"crates/{c}/" for c in SHARED] + ["Cargo.toml", "Cargo.lock", ".gitignore", ".cargo/", "LICENSE-APACHE", "LICENSE-MIT", "docs/", "tools/gen_icons.py", "README.md"])
     readme = read("README.md")
     apps = "\n".join(f"- [{name}](https://github.com/{org}/{d}): `{package}`" for d, package, _, name in APPS)
@@ -137,8 +140,8 @@ The toolkit, and what every Neo app shares: `neo` and `neo-theme` (widgets, layo
 {apps}
 
 ```toml
-neo = {{ git = "https://github.com/{org}/neo", tag = "{tag}" }}
-neo-desktop = {{ git = "https://github.com/{org}/neo", tag = "{tag}" }}
+neo = {{ git = "https://github.com/{org}/{SHARED_NAME}", tag = "{tag}" }}
+neo-desktop = {{ git = "https://github.com/{org}/{SHARED_NAME}", tag = "{tag}" }}
 ```
 
 A new version is a tag `vX.Y.Z` matching the workspace version; an app moves to it by changing the tag in its `Cargo.toml`.
@@ -156,7 +159,7 @@ A new version is a tag `vX.Y.Z` matching the workspace version; an app moves to 
     )
     cargo = read("Cargo.toml")
     cargo = re.sub(r'members = \[.*\]', 'members = ["crates/*"]', cargo)
-    cargo = re.sub(r'^repository = ".*"$', f'repository = "https://github.com/{org}/neo"', cargo, flags=re.M)
+    cargo = re.sub(r'^repository = ".*"$', f'repository = "https://github.com/{org}/{SHARED_NAME}"', cargo, flags=re.M)
     (dest / "Cargo.toml").write_text(cargo)
     (dest / ".gitignore").write_text(GITIGNORE)
     commit(dest, f"The toolkit and what every Neo app shares, as a repository of its own\n\nSplit from mcdearman/neo at {head()}: the apps are each in a repository\nof their own under github.com/{org}, and take these crates at a tag.")
@@ -190,7 +193,7 @@ def app_repo(out, org, tag, d, package, app_id, name):
     dest = out / d
     paths = [f"apps/{d}/", f"dist/applications/{app_id}.desktop", f"dist/icons/hicolor/*/apps/{app_id}.png", f"dist/icons/macos/{app_id}.iconset/", "dist/install.sh", "Cargo.lock", "LICENSE-APACHE", "LICENSE-MIT", ".github/workflows/release.yml"] + EXTRA.get(d, [])
     filtered_clone(dest, paths, [(f"apps/{d}/", "")])
-    shared = lambda crate: f'{crate} = {{ git = "https://github.com/{org}/neo", tag = "{tag}" }}'
+    shared = lambda crate: f'{crate} = {{ git = "https://github.com/{org}/{SHARED_NAME}", tag = "{tag}" }}'
     members = ["xtask"] + (["crates/neo-apollo-core"] if d == "apollo" else [])
     deps = [shared(c) for c in ["neo", "neo-theme", "neo-desktop", "neo-term", "neo-xtask"]] + armature_lines()
     if d == "apollo":
@@ -209,7 +212,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/{org}/{d}"
 
-# What every Neo app shares, at a tagged version of github.com/{org}/neo.
+# What every Neo app shares, at a tagged version of github.com/{org}/{SHARED_NAME}.
 # To work on both side by side, see `.cargo/local.toml.example`.
 [workspace.dependencies]
 {chr(10).join(deps)}
@@ -243,8 +246,8 @@ fn main() -> ExitCode {{
     (dest / ".cargo").mkdir(exist_ok=True)
     (dest / ".cargo/config.toml").write_text('# Settings of one\'s own, not kept in the repository: see `local.toml.example`.\ninclude = [{ path = "local.toml", optional = true }]\n\n[alias]\n# Project tasks: `cargo xtask install`, `cargo xtask uninstall`, `cargo xtask icons`.\nxtask = "run --quiet --package xtask --"\n')
     (dest / ".cargo/local.toml.example").write_text(
-        f'# Copy to `.cargo/local.toml`, which git ignores, to build against a checkout\n# of github.com/{org}/neo beside this one rather than the tag Cargo.toml names.\n\n[patch."https://github.com/{org}/neo"]\n'
-        + "".join(f'{c} = {{ path = "../neo/crates/{c}" }}\n' for c in SHARED)
+        f'# Copy to `.cargo/local.toml`, which git ignores, to build against a checkout\n# of github.com/{org}/{SHARED_NAME} beside this one rather than the tag Cargo.toml names.\n\n[patch."https://github.com/{org}/{SHARED_NAME}"]\n'
+        + "".join(f'{c} = {{ path = "../{SHARED_NAME}/crates/{c}" }}\n' for c in SHARED)
     )
     (dest / ".gitignore").write_text(GITIGNORE)
     (dest / ".github/workflows/release.yml").write_text(release_workflow(d))
@@ -259,7 +262,7 @@ fn main() -> ExitCode {{
 
 {what}
 
-Part of [Neo](https://github.com/{org}/neo), whose toolkit and shared parts it takes at the tag named in `Cargo.toml`.
+Part of [Neo](https://github.com/{org}/{SHARED_NAME}), whose toolkit and shared parts it takes at the tag named in `Cargo.toml`.
 
 ```sh
 cargo run                         # run it from here
@@ -274,13 +277,13 @@ cargo test
 A tag `vX.Y.Z` matching the version in `Cargo.toml` releases that version on the **stable** channel; `main` is released every night it changes on the **nightly** channel, as the pre-release tagged `nightly` (`.github/workflows/release.yml`). An installed {name} looks at its channel when it starts, and installs anything newer to run from the next time it opens; while it runs, a notification says when something new is out. Its settings (⌘, or Ctrl+,) choose the channel, or Settings ▸ Updates does for every Neo app.
 {extra}"""
     )
-    commit(dest, f"{name} as a repository of its own\n\nSplit from mcdearman/neo at {head()}. What every Neo app shares is taken from\ngithub.com/{org}/neo at {tag}, and {name} is released from here.")
+    commit(dest, f"{name} as a repository of its own\n\nSplit from mcdearman/neo at {head()}. What every Neo app shares is taken from\ngithub.com/{org}/{SHARED_NAME} at {tag}, and {name} is released from here.")
     return dest
 
 
 def check_builds(out, org, dest):
     """Builds the repository against the shared one made beside it, as it will be once both are pushed."""
-    patch = [f'patch."https://github.com/{org}/neo".{c}.path="{out / "neo" / "crates" / c}"' for c in SHARED]
+    patch = [f'patch."https://github.com/{org}/{SHARED_NAME}".{c}.path="{out / SHARED_NAME / "crates" / c}"' for c in SHARED]
     args = ["cargo", "check", "--workspace", "--all-targets", "--quiet"]
     for p in patch:
         args += ["--config", p]
@@ -289,13 +292,16 @@ def check_builds(out, org, dest):
 
 
 def main():
+    global SHARED_NAME
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--org", required=True, help="the GitHub organization the repositories go in")
+    ap.add_argument("--shared", default=SHARED_NAME, help=f"the shared repository's name (default {SHARED_NAME})")
     ap.add_argument("--out", default=str(ROOT / "target" / "split"), help="where to make them")
     ap.add_argument("--only", nargs="*", help="only these apps' repositories (by directory under apps/), and the shared one")
     ap.add_argument("--no-check", action="store_true", help="do not check that each builds")
     ap.add_argument("--push", action="store_true", help="push each to github.com/ORG/<name>, which must be there and empty")
     a = ap.parse_args()
+    SHARED_NAME = a.shared
     if shutil.which("git-filter-repo") is None:
         sys.exit("split: needs git-filter-repo: pip install git-filter-repo")
     if run("git", "status", "--porcelain", cwd=ROOT, quiet=True).stdout.strip():
