@@ -8,7 +8,7 @@ use std::path::Path;
 use armature_render::{FontFamily, Point, Rect, Renderer, Scene, TextStyle};
 use neo_theme::{Color, Shadow};
 
-use crate::apps::{APPS, AppInfo};
+use crate::{AppInfo, apps};
 
 /// Sizes for the freedesktop.org hicolor theme and Windows .ico files.
 pub const SIZES: [u32; 8] = [16, 24, 32, 48, 64, 128, 256, 512];
@@ -45,6 +45,17 @@ fn save(r: &mut Renderer, scene: &Scene, px: u32, path: &Path) -> std::io::Resul
 /// template glyph that the system tints, and a red dot shown while
 /// recording. And Apollo's.
 fn tray(r: &mut Renderer, out: &Path) -> std::io::Result<()> {
+    let has = |bin: &str| apps().iter().any(|a| a.bin == bin);
+    if has("neo-recorder") {
+        recorder_tray(r, out)?;
+    }
+    if has("neo-apollo") {
+        apollo_tray(r, out)?;
+    }
+    Ok(())
+}
+
+fn recorder_tray(r: &mut Renderer, out: &Path) -> std::io::Result<()> {
     let mut idle = Scene::new(Color::TRANSPARENT);
     let glyph = r.text().layout(&neo_theme::icons::VIDEO.0.to_string(), &TextStyle { size: 800.0, family: FontFamily::Icons, line_height: 1.0, ..Default::default() }, None);
     let s = glyph.size();
@@ -53,9 +64,11 @@ fn tray(r: &mut Renderer, out: &Path) -> std::io::Result<()> {
 
     let mut recording = Scene::new(Color::TRANSPARENT);
     recording.fill(Rect::new(192.0, 192.0, 640.0, 640.0), 320.0, Color::hex(0xFF3B30), None);
-    save(r, &recording, 44, &out.join("tray/recorder-recording.png"))?;
+    save(r, &recording, 44, &out.join("tray/recorder-recording.png"))
+}
 
-    // Apollo's place there: its own glyph, tinted by the system likewise.
+/// Apollo's place there: its own glyph, tinted by the system likewise.
+fn apollo_tray(r: &mut Renderer, out: &Path) -> std::io::Result<()> {
     let mut apollo = Scene::new(Color::TRANSPARENT);
     let glyph = r.text().layout(&neo_theme::icons::SPARKLES.0.to_string(), &TextStyle { size: 800.0, family: FontFamily::Icons, line_height: 1.0, ..Default::default() }, None);
     let s = glyph.size();
@@ -67,7 +80,7 @@ fn tray(r: &mut Renderer, out: &Path) -> std::io::Result<()> {
 pub fn render_all(out: &Path) -> Result<(), String> {
     let mut r = Renderer::headless(neo_theme::fonts::bundled())?;
     tray(&mut r, out).map_err(|e| e.to_string())?;
-    for app in APPS {
+    for app in apps() {
         let flat = scene(&mut r, app, false);
         for px in SIZES {
             save(&mut r, &flat, px, &out.join(format!("hicolor/{px}x{px}/apps/{}.png", app.id))).map_err(|e| e.to_string())?;

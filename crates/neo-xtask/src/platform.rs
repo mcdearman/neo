@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[cfg(target_os = "macos")]
-use crate::apps::AppInfo;
-use crate::apps::APPS;
+use crate::AppInfo;
+use crate::apps;
 use crate::{built, root};
 
 fn io(context: impl std::fmt::Display) -> impl FnOnce(std::io::Error) -> String {
@@ -107,7 +107,7 @@ fn info_plist(app: &AppInfo) -> String {
 
 #[cfg(target_os = "macos")]
 pub fn install() -> Result<(), String> {
-    for app in APPS {
+    for app in apps() {
         // Update in place, so Spotlight keeps the bundle it already indexed.
         let b = bundle(app);
         if let Some(old) = former_bundle(app) {
@@ -141,7 +141,7 @@ pub fn install() -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 pub fn uninstall() -> Result<(), String> {
-    for app in APPS {
+    for app in apps() {
         // A removed app must not be started at login.
         let _ = std::fs::remove_file(home().join("Library/LaunchAgents").join(format!("{}.plist", app.id)));
         for b in [Some(bundle(app)), former_bundle(app)].into_iter().flatten() {
@@ -168,7 +168,7 @@ pub fn install() -> Result<(), String> {
     let prefix = prefix();
     let bin = prefix.join("bin");
     let share = prefix.join("share");
-    for app in APPS {
+    for app in apps() {
         let exe = bin.join(app.bin);
         copy(&built(app.bin), &exe)?;
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).map_err(io(exe.display()))?;
@@ -193,7 +193,7 @@ pub fn install() -> Result<(), String> {
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn uninstall() -> Result<(), String> {
     let prefix = prefix();
-    for app in APPS {
+    for app in apps() {
         let _ = std::fs::remove_file(prefix.join("bin").join(app.bin));
         let _ = std::fs::remove_file(prefix.join("share/applications").join(format!("{}.desktop", app.id)));
         // A removed app must not be started at login.
@@ -254,7 +254,7 @@ pub fn install() -> Result<(), String> {
     let dir = install_dir();
     let menu = start_menu();
     std::fs::create_dir_all(&menu).map_err(io(menu.display()))?;
-    for app in APPS {
+    for app in apps() {
         let exe = dir.join(format!("{}.exe", app.bin));
         copy(&built(app.bin), &exe)?;
         let mut pngs = Vec::new();

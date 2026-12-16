@@ -1,9 +1,11 @@
 //! Releases: building the apps for a channel, packing them for a release,
 //! and installing them from one.
 //!
-//!     cargo xtask package --channel nightly --out dist/release
-//!     cargo xtask manifest --channel nightly --out dist/release
-//!     cargo xtask install --from stable
+//! ```sh
+//! cargo xtask package --channel nightly --out dist/release
+//! cargo xtask manifest --channel nightly --out dist/release
+//! cargo xtask install --from stable
+//! ```
 //!
 //! A release is published on GitHub (see `.github/workflows/release.yml`)
 //! with each app's program, gzipped, for each platform, and a
@@ -20,7 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use neo_desktop::update::{self, Channel};
 
-use crate::apps::APPS;
+use crate::apps;
 
 /// What a build is stamped with, so that it knows what it is when it
 /// comes to update itself.
@@ -42,7 +44,7 @@ impl Stamp {
 
     /// Sets the variables `neo_desktop::update` reads when it is compiled.
     pub fn apply(&self, cmd: &mut Command) {
-        cmd.env("NEO_CHANNEL", self.channel.key()).env("NEO_COMMIT", &self.commit).env("NEO_BUILD_DATE", &self.date);
+        cmd.env("NEO_CHANNEL", self.channel.key()).env("NEO_COMMIT", &self.commit).env("NEO_BUILD_DATE", &self.date).env("NEO_REPOSITORY", crate::project().repository);
     }
 }
 
@@ -87,7 +89,7 @@ pub fn package(out: &Path) -> Result<(), String> {
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let platform = update::platform();
     let mut list = String::new();
-    for app in APPS {
+    for app in apps() {
         let program = std::fs::read(crate::built(app.bin)).map_err(|e| format!("{}: {e}", crate::built(app.bin).display()))?;
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
         gz.write_all(&program).map_err(|e| e.to_string())?;
@@ -150,7 +152,7 @@ pub fn fetch(channel: Channel) -> Result<PathBuf, String> {
     println!("fetching {} from the {} channel", release.label(), channel.key());
     let dir = crate::target_dir().join("neo-release").join(channel.key());
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for app in APPS {
+    for app in apps() {
         let program = dir.join(format!("{}{}", app.bin, std::env::consts::EXE_SUFFIX));
         update::install(&release, app.bin, &program)?;
         println!("fetched {}", app.name);

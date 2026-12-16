@@ -17,3 +17,4 @@ armature = { git = "https://github.com/mcdearman/armature", rev = "1ccfbad33ccd3
 neo = { path = "crates/neo" }
 neo-desktop = { path = "crates/neo-desktop" }
 neo-term = { path = "crates/neo-term" }
+neo-xtask = { path = "crates/neo-xtask" }

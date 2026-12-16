@@ -1,0 +1,14 @@
+[package]
+name = "neo-xtask"
+description = "Project tasks for Neo apps: install them on macOS, Linux or Windows, draw their icons, and build and pack them for a release"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+neo-theme.workspace = true
+neo-desktop.workspace = true
+armature-render.workspace = true
+flate2 = "1"
+sha2 = "0.10"

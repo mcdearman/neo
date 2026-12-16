@@ -20,7 +20,8 @@
 //! A program that was not built for a channel (`cargo build` or `cargo
 //! run`) never updates itself: `cargo xtask install` and the release
 //! builds say which channel a build is for, through `NEO_CHANNEL`,
-//! `NEO_COMMIT` and `NEO_BUILD_DATE` when it is compiled. `NEO_UPDATES=off`
+//! `NEO_COMMIT` and `NEO_BUILD_DATE` when it is compiled, and
+//! `NEO_REPOSITORY` names the GitHub repository it is released from. `NEO_UPDATES=off`
 //! in the environment turns updating off, and `NEO_UPDATE_URL` fetches
 //! releases from `<url>/<channel>/` instead of GitHub, for trying it out.
 
@@ -209,7 +210,8 @@ pub fn release_url(channel: Channel) -> String {
     if let Some(base) = std::env::var("NEO_UPDATE_URL").ok().filter(|b| !b.is_empty()) {
         return format!("{}/{}/", base.trim_end_matches('/'), channel.key());
     }
-    let repo = env!("CARGO_PKG_REPOSITORY").trim_end_matches('/');
+    // The app's own repository, which the build names; else Neo's.
+    let repo = option_env!("NEO_REPOSITORY").unwrap_or(env!("CARGO_PKG_REPOSITORY")).trim_end_matches('/');
     match channel {
         // The newest release that is not a pre-release: nightlies are.
         Channel::Stable => format!("{repo}/releases/latest/download/"),

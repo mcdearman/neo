@@ -174,7 +174,12 @@ For a conversation: `transcript` shows what has been said (`Said`, by `Speaker::
 | `neo` | The Neo toolkit: themed controls (buttons, inputs, toggles, sliders, menus, the code editor), the Neo title bar, and the `App` trait the apps implement, built on `armature`. |
 | `neo-desktop` | What the apps share: the appearance file and live reload, file helpers (standard folders, sizes, dates, Trash, open with the default app) and common layout pieces such as the sidebar and settings rows. |
 | `neo-term` | A terminal to put in an app: a shell in a pty, its screen, and the widget that shows it. NeoTerm and NeoCode's Ctrl+Tab panel are both this. |
+| `neo-xtask` | The project tasks for a repository of Neo apps (installing, icons, packing releases), behind `cargo xtask`, which is a few lines naming the apps. |
 | `apps/*` | The desktop apps above, one binary each. |
+
+### One repository to each app
+
+`tools/split.py --org ORG` makes a repository for each app and one, `neo`, for what they share (`neo`, `neo-theme`, `neo-desktop` with the updater, `neo-term`, `neo-xtask`), each with the history of its files, in `target/split`, and checks that each app builds against the shared one made beside it. The shared one is tagged `v<version>`, and each app takes it from `github.com/ORG/neo` at that tag, so an app moves to a newer toolkit by changing the tag in its `Cargo.toml`. Each app's repository has its own `cargo xtask`, its icons and desktop entry, and its own release workflow, so it is released, and updates itself, on its own. Apollo keeps `neo-apollo-core`. With `--push` it pushes each to `github.com/ORG/<name>`, which must be there and empty (`neo`, `files`, `terminal`, `settings`, `monitor`, `calculator`, `photos`, `videos`, `recorder`, `launcher`, `shell`, `disk`, `apollo`, `code`). It needs `git-filter-repo` (`pip install git-filter-repo`).
 
 ### Widgets
 
