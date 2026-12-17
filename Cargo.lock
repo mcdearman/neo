@@ -135,7 +135,7 @@ dependencies = [
 [[package]]
 name = "armature"
 version = "0.1.0"
-source = "git+https://github.com/mcdearman/armature?rev=1ccfbad33ccd34f396e942d13b3d77cd4ee696b1#1ccfbad33ccd34f396e942d13b3d77cd4ee696b1"
+source = "git+https://github.com/mcdearman/armature?rev=f11a2322c8bdaea1809ee4f82250800963706045#f11a2322c8bdaea1809ee4f82250800963706045"
 dependencies = [
  "arboard",
  "armature-render",
@@ -146,13 +146,14 @@ dependencies = [
  "raw-window-handle",
  "regex",
  "window-vibrancy",
+ "windows-sys 0.61.2",
  "winit",
 ]
 
 [[package]]
 name = "armature-render"
 version = "0.1.0"
-source = "git+https://github.com/mcdearman/armature?rev=1ccfbad33ccd34f396e942d13b3d77cd4ee696b1#1ccfbad33ccd34f396e942d13b3d77cd4ee696b1"
+source = "git+https://github.com/mcdearman/armature?rev=f11a2322c8bdaea1809ee4f82250800963706045#f11a2322c8bdaea1809ee4f82250800963706045"
 dependencies = [
  "bytemuck",
  "glyphon",
@@ -1207,7 +1208,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.21",
- "windows 0.62.2",
+ "windows 0.61.3",
 ]
 
 [[package]]
@@ -1322,7 +1323,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core 0.61.2",
 ]
 
 [[package]]
