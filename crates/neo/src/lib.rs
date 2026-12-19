@@ -55,6 +55,11 @@ mod anim {
 }
 
 pub use app::{run, App, Themed};
+#[cfg(target_os = "android")]
+pub use app::run_in;
+/// The activity an Android app is started in: see [`run_in`].
+#[cfg(target_os = "android")]
+pub use armature::AndroidApp;
 pub use cx::{FocusRing, ThemeCx};
 
 pub use armature::{Align, Anim, Cx, CursorIcon, Decorations, DrawCx, Element, Error, EventCx, Length, Limits, Padding, Proxy, ResizeEdge, Subscription, Ui, Widget, WidgetId, WindowGeometry, WindowRequest, WindowSettings, WindowState};

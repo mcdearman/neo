@@ -127,6 +127,19 @@ impl App for Counter {
 fn main() -> Result<(), neo::Error> { neo::run(Counter::default()) }
 ```
 
+On Android the app is a library the system loads into an activity, begun at `android_main`, and run in that activity with `neo::run_in`:
+
+```rust
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+fn android_main(activity: neo::AndroidApp) {
+    neo::run_in(activity, Counter::default()).unwrap();
+    std::process::exit(0); // one event loop to a process
+}
+```
+
+There the window is the screen, with no title bar, and the view is kept clear of the status bar and the soft keyboard, which comes up while a text field has focus. A finger is the pointer: a tap is a click, a drag scrolls a `scrollable` (and the list flies on when it is flicked), and two fingers pinch. For a phone's narrow screen, `drawer(view, sheet, open, on_close)` puts a sidebar in a side sheet that slides in from the left over a scrim and closes on a tap on the scrim, Escape, or a swipe back toward the edge. The headless harness plays fingers too (`tap`, `swipe`), so this is tested on a desktop. See Armature's README for what Android is like underneath. The apps above are desktop apps and are not built for Android.
+
 ## The Meadow colours in VS Code
 
 `dist/vscode/neo-meadow` is a VS Code extension with the same colour scheme, as **Neo Meadow Dark** and **Neo Meadow Light**. `dist/vscode/package.sh` packs it as a `.vsix` under `target/`, to install with `code --install-extension`. Its colours are a copy of the ones in `crates/neo/src/widgets/highlight.rs` and `neo-theme`, to be brought up to date by hand if those change.
@@ -155,7 +168,7 @@ For a conversation: `transcript` shows what has been said (`Said`, by `Speaker::
 
 ### Widgets
 
-Text, Icon, Picture, Container, Row, Column, Stack, Space, Divider, Scrollable, MouseArea, PopupMenu, Button (raised, accent, ghost, round), Toggle, Checkbox, Slider, Segmented, TextInput, TextEditor, ProgressBar, Gauge and Sparkline.
+Text, Icon, Picture, Container, Row, Column, Stack, Space, Divider, Scrollable, Drawer, MouseArea, PopupMenu, Button (raised, accent, ghost, round), Toggle, Checkbox, Slider, Segmented, TextInput, TextEditor, ProgressBar, Gauge and Sparkline.
 
 An app's menu bar comes from `App::menus`: a list of `Menu`s holding `MenuEntry`s, each with an optional `Shortcut`. macOS shows them in its own menu bar at the top of the screen; on Windows and Linux Neo draws them in the title bar. Entries without a message are greyed out, and a shortcut works whether or not its menu is open. `App::app_menu` holds entries about the app as a whole, such as Settings: macOS puts them under the app's name, and elsewhere they follow the first menu.
 
@@ -248,10 +261,11 @@ The text editor widget does the drawing through `TextEditor::marks`, `tokens` an
 | Linux, X11 | Vulkan / GL | Translucent, no blur | Neo, with edge resizing |
 | macOS | Metal | Clear Liquid Glass on macOS 26+, HUD blur before that; both clipped to Neo's corner radius | Neo, with native shadow and resizing |
 | Windows 10/11 | DX12 / Vulkan | Acrylic (Windows 11 rounds it with its own 8px corner) | Neo, with edge resizing |
+| Android 8+ | Vulkan / GL | None: the window is the screen | The system's status bar |
 
 Blur strength is adjustable on macOS and for in-window glass everywhere. Windows acrylic and KDE's blur have no strength setting. On macOS, Neo sets the radius on the system glass's backdrop filter. That key is undocumented, so if a macOS update renames it, the slider stops affecting the window blur and the system default applies.
 
-Tested so far: macOS, both running and with the test suite. Linux and Windows type-check (`cargo check --target …`) but have not been run yet.
+Tested so far: macOS, both running and with the test suite. Linux and Windows type-check (`cargo check --target …`) but have not been run yet. The toolkit builds for Android (`aarch64-linux-android`) and its touch handling is tested headlessly; it has not yet been run on a phone.
 
 ## Roadmap
 

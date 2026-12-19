@@ -487,6 +487,10 @@ impl<M: 'static> Widget<M> for TextEditor<M> {
         true
     }
 
+    fn takes_text(&self) -> bool {
+        true
+    }
+
     fn layout(&mut self, cx: &mut Cx, limits: Limits) -> Size {
         let l = limits.constrain(self.width, self.height);
         let size = l.resolve(Size::new(if l.max.w.is_finite() { l.max.w } else { 600.0 }, if l.max.h.is_finite() { l.max.h } else { 400.0 }));

@@ -170,8 +170,12 @@ impl<A: App> armature::App for Themed<A> {
     }
 
     fn style(&self, system: armature::Scheme) -> Style {
-        let theme = self.0.theme(scheme(system));
-        Style::new(theme).content(theme.palette().text).text(theme.text(TextRole::Body).style()).window_radius(theme.window_radius()).backdrop_blur(theme.glass.enabled.then_some(theme.glass.blur))
+        let mut theme = self.0.theme(scheme(system));
+        // A phone's window is the screen, with nothing behind it to see through to.
+        if cfg!(target_os = "android") {
+            theme.glass.enabled = false;
+        }
+        Style::new(theme).content(theme.palette().text).text(theme.text(TextRole::Body).style()).window_radius(theme.window_radius()).backdrop_blur(theme.glass.enabled.then_some(theme.glass.blur)).background(theme.palette().bg)
     }
 
     fn fonts(&self) -> armature::Fonts {
@@ -257,6 +261,30 @@ impl<A: App> armature::App for Themed<A> {
 }
 
 /// Opens a window and runs `app` until it closes.
+///
+/// On Android, use [`run_in`].
 pub fn run<A: App>(app: A) -> Result<(), armature::Error> {
     armature::run(Themed(app))
+}
+
+/// Runs `app` in the Android activity it was started in, which the
+/// library's `android_main` is handed, until the activity ends:
+///
+/// ```ignore
+/// #[unsafe(no_mangle)]
+/// fn android_main(activity: neo::AndroidApp) {
+///     neo::run_in(activity, MyApp::default()).unwrap();
+///     // One event loop to a process: a new activity needs a new process.
+///     std::process::exit(0);
+/// }
+/// ```
+///
+/// The window is the screen, with no title bar, and the view is kept clear
+/// of the status bar and the soft keyboard, which comes up while a text
+/// field has focus. A finger is the pointer: a tap is a click, a drag
+/// scrolls a [`scrollable`](crate::widgets::scrollable), two fingers pinch.
+/// See [`drawer`](crate::widgets::drawer) for a phone's side sheet.
+#[cfg(target_os = "android")]
+pub fn run_in<A: App>(activity: armature::AndroidApp, app: A) -> Result<(), armature::Error> {
+    armature::run_in(activity, Themed(app))
 }

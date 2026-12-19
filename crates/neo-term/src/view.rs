@@ -99,6 +99,10 @@ impl<L: EventListener + 'static, M: 'static> Widget<M> for TermView<L, M> {
         true
     }
 
+    fn takes_text(&self) -> bool {
+        true
+    }
+
     fn layout(&mut self, cx: &mut Cx, limits: Limits) -> Size {
         let size = limits.max;
         let probe = cx.text().layout("MMMMMMMMMM", &self.font.style(false), None);
