@@ -202,8 +202,10 @@ Conventions:
 - **`[when.*]`** blocks hold per-machine and per-OS overrides, so one
   dotfiles repo can serve all of Chris's machines.
 - **Lists merge, tables override**, in this order: built-in defaults <
-  `neo.toml` < `apps/<app>.toml` < includes in the order given < project
-  file < `[when.*]` blocks that match.
+  `neo.toml` < `apps/<app>.toml` < project file < `[when.*]` blocks that
+  match, each file read after what it includes, so that the file itself
+  wins over its includes. (This is how #5 reads them; the project file is
+  not read yet.)
 
 ### 3.3 Behaviour every app shares
 
