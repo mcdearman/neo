@@ -1,0 +1,34 @@
+-- Not part of the API: a stand-in host made of handlers, so that the package
+-- type-checks with no Neo app around it. A Neo app answers these effects
+-- itself (docs/design/plugins-and-config.md, §4.2).
+use Neo (Neo, Value, Event)
+use Code (Editor, Terminal, Buffer, Mode)
+use Scripts (runTests)
+
+rustFile : Buffer
+rustFile = Buffer { id = 1, path = "src/main.rs", language = "rust", dirty = False, lines = 10, version = 1 }
+
+main : () -> () ! Console
+main _ =
+  handle
+    handle
+      handle runTests () with
+        buffers _ k -> k Nil
+        active _ k -> k (Just rustFile)
+        text _ k -> k ""
+        slice _ _ k -> k ""
+        selections _ k -> k Nil
+        mode _ k -> k Mode.Normal
+        edit _ _ _ k -> k (Ok ())
+        select _ _ k -> k ()
+        open _ _ k -> k 1
+        save _ k -> k (Ok ())
+    with
+      sendLine s k -> let _ = putStrLn ("terminal: " ++ s) in k ()
+      openTerminal _ k -> k ()
+  with
+    run _ k -> k (Ok (Value.Flag True))
+    setting _ k -> k Nothing
+    notify s k -> let _ = putStrLn ("notify: " ++ s) in k ()
+    next _ k -> k (Event { name = "none", fields = Nil })
+    listen _ k -> k ()

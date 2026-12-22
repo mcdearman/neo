@@ -1,0 +1,114 @@
+-- NeoCode's own effects, beside Neo's (docs/design/plugins-and-config.md, §5.3),
+-- and what a plugin hands NeoCode to draw (§5.4).
+--
+-- Buffers are named by their number. An edit carries the buffer's version it
+-- was worked out against, and is refused if the buffer has moved on.
+
+@pub
+record Buffer = { id : Int, path : String, language : String, dirty : Bool, lines : Int, version : Int }
+
+@pub
+record Position = { line : Int, column : Int }
+
+@pub
+record Range = { start : Position, end : Position }
+
+@pub
+record Change = { range : Range, text : String }
+
+@pub
+data Mode = Normal | Select | Insert
+
+@pub
+data Level = Info | Warning | Problem
+
+-- An inline hint, an underline, a sign in the gutter or ghost text, by kind.
+@pub
+record Decoration = { range : Range, kind : String, text : String }
+
+@pub
+record Diagnostic = { range : Range, level : Level, message : String }
+
+-- A program to start: only those in the plugin's `permissions.process`.
+-- `unset` names variables to take out of what it inherits.
+@pub
+record Spawn = { program : String, args : List String, cwd : Maybe String, env : List (Pair String String), unset : List String }
+
+@pub
+effect Editor where
+  buffers : () -> List Buffer
+  active : () -> Maybe Buffer
+  text : Int -> String
+  slice : Int -> Range -> String
+  selections : Int -> List Range
+  mode : () -> Mode
+  edit : Int -> Int -> List Change -> Result String ()
+  select : Int -> List Range -> ()
+  open : String -> Maybe Position -> Int
+  save : Int -> Result String ()
+
+-- One line of a conversation, for the transcript widget.
+@pub
+data Said = You String | Them String | Note String
+
+@pub
+record Item = { id : String, label : String, detail : String }
+
+-- A node of a tree: its id, its label and what is under it.
+@pub
+data Node = Node String String (List Node)
+
+-- What a plugin's panel shows, from Neo's widgets. Clicks and typing come
+-- back as `panel-input` events carrying the widget's id.
+@pub
+data View
+  = Column (List View) | Row (List View) | Scroll View
+  | Text String | Markdown String
+  | Code String String
+  | Transcript (List Said)
+  | Input String String Bool
+  | Button String String
+  | Choices String (List Item)
+  | Tree String (List Node)
+  | Divider | Spinner
+
+@pub
+effect Ui where
+  show : String -> View -> ()
+  status : String -> String -> ()
+  toast : Level -> String -> ()
+  pick : List Item -> Maybe String
+  prompt : String -> Maybe String
+  decorate : Int -> String -> List Decoration -> ()
+
+@pub
+effect Workspace where
+  root : () -> String
+  read : String -> Result String String
+  write : String -> String -> Result String ()
+  find : String -> List String
+  watch : String -> ()
+
+-- `request` asks the running server for a language anything: the method and
+-- its parameters as JSON, and the answer as JSON.
+@pub
+effect Lsp where
+  request : String -> String -> String -> Result String String
+  diagnostics : Int -> List Diagnostic
+
+@pub
+effect Programs where
+  spawn : Spawn -> Result String Int
+  send : Int -> String -> ()
+  kill : Int -> ()
+
+@pub
+effect Terminal where
+  sendLine : String -> ()
+  openTerminal : Maybe String -> ()
+
+-- A plugin's own, kept across reloads.
+@pub
+effect Store where
+  get : String -> Maybe String
+  put : String -> String -> ()

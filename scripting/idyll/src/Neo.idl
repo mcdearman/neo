@@ -1,0 +1,35 @@
+-- What every Neo app answers, for scripts in every app.
+
+@pub
+data Value = Flag Bool | Number Int | Text String | Many (List Value)
+
+-- A command by name, with its arguments: `code.open "src/main.rs"`.
+@pub
+record Command = { name : String, args : List Value }
+
+-- Something that happened, by name, with what happened.
+@pub
+record Event = { name : String, fields : List (Pair String Value) }
+
+@pub
+effect Neo where
+  run : Command -> Result String Value
+  setting : String -> Maybe Value
+  notify : String -> ()
+  next : () -> Event
+  listen : String -> ()
+
+-- A command with no arguments.
+@pub
+command : String -> Command
+command name = Command { name = name, args = Nil }
+
+-- A field of an event, by its name, if it has one.
+@pub
+field : String -> Event -> Maybe Value
+field key e = lookup key e.fields
+  where
+    lookup : String -> List (Pair String Value) -> Maybe Value
+    lookup k xs = case xs of
+      Nil -> Nothing
+      (Pair j v) :: rest -> if j == k then Just v else lookup k rest

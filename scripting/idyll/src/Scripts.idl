@@ -1,0 +1,35 @@
+-- The examples in docs/design/plugins-and-config.md, §4.3.
+use Neo (Neo, Value, Command, field, run, notify, next, listen)
+use Code (Buffer, Editor, Terminal, active, sendLine)
+use Std.String (endsWith)
+use Value.*
+
+-- apps/neo-code.idl: what a key bound to `script:runTests` runs.
+@pub
+runTests : () -> () ! {Editor, Terminal, Neo}
+runTests _ = case active () of
+  Just f -> if endsWith ".rs" f.path
+            then sendLine "cargo test"
+            else notify "No tests for this kind of file."
+  Nothing -> ()
+
+quiet : Bool -> Command
+quiet on = Command { name = "settings.set", args = #[Text "notifications.quiet", Flag on] }
+
+isCode : Maybe Value -> Bool
+isCode app = case app of
+  Just (Text name) -> name == "neo-code"
+  _ -> False
+
+-- init.idl: notifications stay quiet while NeoCode has the focus. It never
+-- finishes, so its row has Div.
+@pub
+focusMode : () -> () ! {Neo, Div}
+focusMode _ =
+  let _ = listen "desktop.window-focused" in loop ()
+  where
+    loop : () -> () ! {Neo, Div}
+    loop u =
+      let e = next ()
+          _ = run (quiet (isCode (field "app" e)))
+       in loop ()
