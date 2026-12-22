@@ -19,8 +19,10 @@ use std::time::{Duration, Instant, SystemTime};
 use neo::prelude::*;
 use neo::{Image, Key, KeyEvent, Modifiers, Point, Proxy, Size, WindowGeometry};
 use neo_desktop::fs::{file_icon, friendly_time, home_dir, human_size, move_to_trash, natural_cmp, open_file, roots, user_dir};
+use neo_desktop::control::{Args, Commands, Control};
 use neo_desktop::ui::{nav_item, notice, section, split};
 use neo_desktop::Desktop;
+use serde_json::json;
 
 /// Rows beyond this are not built; searching narrows the list instead.
 const MAX_ROWS: usize = 800;
@@ -61,6 +63,8 @@ enum Naming {
 
 struct Files {
     desktop: Desktop,
+    /// Its commands, and the keys, rules and hooks of the settings files.
+    control: Control<Msg>,
     dir: PathBuf,
     entries: Vec<Entry>,
     stamp: Option<SystemTime>,
@@ -172,9 +176,65 @@ enum Msg {
     /// A right click on a bookmark.
     BookmarkMenu(PathBuf, Point),
     CloseBookmarkMenu,
+    /// Go to a folder; given a file, to its folder with the file selected.
+    Show(PathBuf),
+    /// Do what a row of the context menu does, for the selection, or for
+    /// this folder when nothing is selected.
+    Act(Choice),
     Poll,
     /// The Settings entry and panel every Neo app has.
     Desktop(neo_desktop::DesktopMsg),
+}
+
+/// What Files can be asked to do by name: from a key in its settings
+/// file, a hook, or `neo run files.…`.
+fn commands() -> Commands<Msg> {
+    Commands::new("neo-files", "files")
+        .with("go", "PATH", "Goes to the folder PATH; given a file, to its folder with the file selected.", |a| Ok(Msg::Show(a.path(0)?)))
+        .add("home", "Goes to the home folder.", || Msg::Go(home_dir()))
+        .add("back", "Goes back to the folder shown before.", || Msg::Back)
+        .add("forward", "Goes forward again after going back.", || Msg::Forward)
+        .add("up", "Goes to the folder this one is in.", || Msg::Up)
+        .add("open", "Opens what is selected: a folder is gone into, a file opened in its app.", || Msg::Open)
+        .add("select.next", "Selects the entry after the one selected.", || Msg::Select(1))
+        .add("select.previous", "Selects the entry before the one selected.", || Msg::Select(-1))
+        .add("select.all", "Selects everything shown.", || Msg::SelectAll)
+        .with("search", "TEXT", "Shows only the entries whose names have TEXT in them.", |a| Ok(Msg::Query(a.text(0)?)))
+        .add("search.clear", "Shows every entry again.", || Msg::Query(String::new()))
+        .add("hidden", "Shows hidden files, or hides them again.", || Msg::Hidden)
+        .with("sort", "name|size|modified|created", "Sorts by that; sorting by what it is sorted by already turns the order round.", |a| Ok(Msg::Sort(sort_by(a)?)))
+        .with("view", "list|compact|grid", "Shows the folder as a list, a compact list or a grid of thumbnails, and remembers it for the folder.", |a| {
+            let name = a.text(0)?;
+            ViewMode::from_name(&name).map(Msg::View).ok_or_else(|| format!("files.view takes list, compact or grid, not “{name}”"))
+        })
+        .add("new-folder", "Makes a new folder here, asking for its name.", || Msg::NewFolder)
+        .add("rename", "Renames the selected entry, asking for the new name.", || Msg::Rename)
+        .add("duplicate", "Makes a copy of each selected entry beside it.", || Msg::Act(Choice::Duplicate))
+        .add("copy-path", "Puts the paths of the selected entries, or of this folder, on the clipboard.", || Msg::Act(Choice::CopyPath))
+        .add("trash", "Moves the selected entries to the Trash.", || Msg::Trash)
+        .add("bookmark", "Puts the selected folder, or this one, in the sidebar, or takes it out.", || Msg::Act(Choice::Bookmark))
+        .add("terminal", "Opens a terminal in the selected folder, or in this one.", || Msg::Act(Choice::Terminal))
+        .add("code", "Opens the selected entry, or this folder, in NeoCode.", || Msg::Act(Choice::Code))
+        .add("disk", "Shows what is using the space in the selected folder, or in this one, in NeoDisk.", || Msg::Act(Choice::Disk))
+        .add("properties", "Shows the Properties of the selected entry, or of this folder.", || Msg::Act(Choice::Properties))
+        .add("properties.close", "Closes the Properties.", || Msg::CloseProps)
+        .event("folder-shown", "path", "A folder was shown: the one Files started in, or one gone to.")
+        .event("opened", "path", "A file was opened in its app.")
+        .event("folder-created", "path", "A new folder was made and named.")
+        .event("renamed", "from, path", "An entry was renamed from one path to another.")
+        .event("trashed", "path", "An entry was moved to the Trash, one event each.")
+        .desktop(Msg::Desktop)
+}
+
+/// The order a command's first argument names.
+fn sort_by(a: &Args) -> Result<SortBy, String> {
+    match a.text(0)?.as_str() {
+        "name" => Ok(SortBy::Name),
+        "size" => Ok(SortBy::Size),
+        "modified" => Ok(SortBy::Modified),
+        "created" => Ok(SortBy::Created),
+        other => Err(format!("files.sort takes name, size, modified or created, not “{other}”")),
+    }
 }
 
 /// How the folder's contents are laid out.
@@ -335,6 +395,7 @@ impl Files {
     fn new(dir: PathBuf) -> Self {
         let mut f = Self {
             desktop: Desktop::load(),
+            control: Control::new(commands()),
             dir: PathBuf::new(),
             entries: vec![],
             stamp: None,
@@ -396,6 +457,7 @@ impl Files {
                     self.anchor = None;
                     self.query.clear();
                     self.naming = None;
+                    self.control.emit("folder-shown", json!({ "path": dir }));
                 }
                 self.dir = dir;
                 self.status = None;
@@ -535,6 +597,8 @@ impl Files {
             self.navigate(path);
         } else if let Err(err) = open_file(&path) {
             self.status = Some((Tone::Bad, format!("Could not open {}: {err}", e.name)));
+        } else {
+            self.control.emit("opened", json!({ "path": path }));
         }
     }
 
@@ -552,6 +616,10 @@ impl Files {
         };
         match result {
             Ok(path) => {
+                match &naming {
+                    Naming::NewFolder(_) => self.control.emit("folder-created", json!({ "path": path })),
+                    Naming::Rename { from, .. } => self.control.emit("renamed", json!({ "from": from, "path": path })),
+                }
                 self.reload();
                 self.select_only(path);
             }
@@ -592,6 +660,9 @@ impl App for Files {
     }
 
     fn start(&mut self, proxy: Proxy<Msg>) {
+        self.control.start(proxy.clone());
+        // The folder it started in, now that someone can hear of it.
+        self.control.emit("folder-shown", json!({ "path": self.dir }));
         self.proxy = Some(proxy.clone());
         // One worker makes thumbnails, so a folder of photos does not swamp the machine.
         let (tx, rx) = std::sync::mpsc::channel::<(u64, PathBuf)>();
@@ -648,6 +719,9 @@ impl App for Files {
     }
 
     fn on_key(&self, k: &KeyEvent) -> Option<Msg> {
+        if let Some(m) = self.control.on_key(k, None) {
+            return Some(m);
+        }
         let cmd = k.modifiers.command();
         match &k.key {
             Key::Up if k.modifiers.alt => Some(Msg::Up),
@@ -784,7 +858,10 @@ impl App for Files {
                 let mut failed: Option<(PathBuf, std::io::Error)> = None;
                 for p in &targets {
                     match move_to_trash(p) {
-                        Ok(_) => moved.push(p.clone()),
+                        Ok(_) => {
+                            self.control.emit("trashed", json!({ "path": p }));
+                            moved.push(p.clone());
+                        }
                         Err(e) => {
                             // Stop at the first problem and keep the rest selected.
                             failed = Some((p.clone(), e));
@@ -896,6 +973,23 @@ impl App for Files {
             }
             Msg::BookmarkMenu(path, at) => self.bookmark_menu = Some((path, at)),
             Msg::CloseBookmarkMenu => self.bookmark_menu = None,
+            Msg::Show(path) => {
+                let path = std::path::absolute(&path).unwrap_or(path);
+                match path.parent() {
+                    Some(parent) if path.exists() && !path.is_dir() => {
+                        self.navigate(parent.to_path_buf());
+                        if self.dir == parent {
+                            self.show(path);
+                        }
+                    }
+                    _ => self.navigate(path),
+                }
+            }
+            Msg::Act(choice) => {
+                // As the context menu does, opened on the entry chosen last.
+                self.menu = Some((self.selected.last().cloned(), Point::ZERO));
+                self.update(Msg::Choose(choice));
+            }
             Msg::Context(path, at) => {
                 // Right-clicking an entry selects it, as file managers do,
                 // unless it is already part of a selection to act on.
@@ -991,6 +1085,10 @@ impl App for Files {
             }
             Msg::Poll => {
                 self.desktop.poll();
+                self.control.poll();
+                if let Some(e) = self.control.take_failure() {
+                    self.status = Some((Tone::Bad, e));
+                }
                 if dir_stamp(&self.dir) != self.stamp {
                     let status = self.status.take();
                     self.reload();
@@ -1512,6 +1610,34 @@ mod tests {
         std::fs::create_dir_all(d.join("alpha")).unwrap();
         std::fs::write(d.join("notes.txt"), "hi").unwrap();
         d
+    }
+
+    #[test]
+    fn every_command_without_arguments_resolves() {
+        use neo_desktop::control::Invocation;
+        let all = commands();
+        for info in all.commands().filter(|i| i.args.is_empty()) {
+            assert!(all.resolve(&Invocation::new(&info.name)).is_ok(), "{} does not resolve", info.name);
+        }
+    }
+
+    #[test]
+    fn commands_with_arguments_go_to_a_path_and_set_the_view() {
+        use neo_desktop::control::Invocation;
+        let all = commands();
+        let run = |v: serde_json::Value| all.resolve(&Invocation::from_value(&v).unwrap());
+        assert!(matches!(run(json!(["files.view", "grid"])), Ok(Msg::View(ViewMode::Grid))));
+        assert!(run(json!(["files.view", "tiles"])).is_err());
+        assert!(matches!(run(json!(["files.sort", "modified"])), Ok(Msg::Sort(SortBy::Modified))));
+        // Going to a file shows its folder with the file selected.
+        let root = temp_dir("command-go");
+        let mut f = Files::new(root.join("alpha"));
+        let Ok(go) = run(json!(["files.go", root.join("notes.txt")])) else { panic!("files.go takes a path") };
+        f.update(go);
+        assert_eq!((f.dir.clone(), f.selected.clone()), (root.clone(), vec![root.join("notes.txt")]));
+        f.update(run(json!(["files.go", root.join("alpha")])).unwrap());
+        assert_eq!(f.dir, root.join("alpha"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

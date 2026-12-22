@@ -751,6 +751,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "doctest-file"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2db04e74f0a9a93103b50e90b96024c9b2bdca8bce6a632ec71b88736d3d359"
+
+[[package]]
 name = "document-features"
 version = "0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1208,7 +1214,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.21",
- "windows 0.61.3",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -1323,7 +1329,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.61.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -1496,6 +1502,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c033f80b2c113cdf91ab7a33faa9cbc014726dcad99880c8609af2a370edf37d"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "interprocess"
+version = "2.4.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3224ab05fe77e9d2dc7bb73963d0f6fdcac2df6cbc2f40d4fae55920193a7e3b"
+dependencies = [
+ "doctest-file",
+ "libc",
+ "recvmsg",
+ "widestring",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1939,6 +1958,7 @@ dependencies = [
  "notify",
  "png",
  "rfd",
+ "serde_json",
  "tray-icon",
 ]
 
@@ -1968,6 +1988,15 @@ version = "0.1.0"
 dependencies = [
  "neo",
  "neo-desktop",
+ "serde_json",
+]
+
+[[package]]
+name = "neo-cli"
+version = "0.1.0"
+dependencies = [
+ "neo-desktop",
+ "serde_json",
 ]
 
 [[package]]
@@ -1987,7 +2016,10 @@ name = "neo-desktop"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "gethostname",
+ "interprocess",
  "neo",
+ "serde_json",
  "toml_edit 0.22.27",
 ]
 
@@ -2000,6 +2032,7 @@ dependencies = [
  "neo-desktop",
  "rayon",
  "rfd",
+ "serde_json",
  "sysinfo",
 ]
 
@@ -2012,6 +2045,7 @@ dependencies = [
  "libc",
  "neo",
  "neo-desktop",
+ "serde_json",
 ]
 
 [[package]]
@@ -2022,6 +2056,7 @@ dependencies = [
  "global-hotkey",
  "neo",
  "neo-desktop",
+ "serde_json",
 ]
 
 [[package]]
@@ -2031,6 +2066,7 @@ dependencies = [
  "libc",
  "neo",
  "neo-desktop",
+ "serde_json",
  "sysinfo",
  "windows-sys 0.59.0",
 ]
@@ -2043,6 +2079,7 @@ dependencies = [
  "image",
  "neo",
  "neo-desktop",
+ "serde_json",
 ]
 
 [[package]]
@@ -2061,6 +2098,7 @@ dependencies = [
  "neo",
  "neo-desktop",
  "png",
+ "serde_json",
  "tray-icon",
  "windows-sys 0.59.0",
 ]
@@ -2087,6 +2125,7 @@ dependencies = [
  "image",
  "neo",
  "neo-desktop",
+ "serde_json",
 ]
 
 [[package]]
@@ -2104,6 +2143,7 @@ dependencies = [
  "neo",
  "neo-desktop",
  "neo-term",
+ "serde_json",
 ]
 
 [[package]]
@@ -2120,6 +2160,7 @@ dependencies = [
  "cc",
  "neo",
  "neo-desktop",
+ "serde_json",
 ]
 
 [[package]]
@@ -2906,6 +2947,12 @@ dependencies = [
  "font-types 0.12.5",
  "once_cell",
 ]
+
+[[package]]
+name = "recvmsg"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3edd4d5d42c92f0a659926464d4cce56b562761267ecf0f469d85b7de384175"
 
 [[package]]
 name = "redox_syscall"
@@ -4215,6 +4262,12 @@ dependencies = [
  "static_assertions",
  "web-sys",
 ]
+
+[[package]]
+name = "widestring"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
 
 [[package]]
 name = "winapi"

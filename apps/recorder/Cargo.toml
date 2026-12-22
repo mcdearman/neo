@@ -13,6 +13,7 @@ global-hotkey = "0.8"
 # Screenshots are put on the clipboard as pictures.
 arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
 png = "0.18"
+serde_json = "1.0.151"
 
 # The menu bar and system tray icon. Linux uses the StatusNotifierItem
 # protocol over D-Bus instead, which needs no GTK.

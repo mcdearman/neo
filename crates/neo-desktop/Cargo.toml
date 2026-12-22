@@ -9,3 +9,8 @@ license.workspace = true
 neo.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 toml_edit = "0.22"
+serde_json = "1.0.151"
+gethostname = "1"
+
+[target.'cfg(windows)'.dependencies]
+interprocess = "2"

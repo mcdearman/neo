@@ -16,12 +16,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use neo::prelude::*;
-use neo::{Image, Point, Proxy, Rect, Size};
+use neo::{Image, KeyEvent, Point, Proxy, Rect, Size};
 use neo_desktop::fs::human_bytes_binary;
 use neo_desktop::pointing::{self, Scrolling};
 use neo_desktop::tiling::{self, Layout, Mode, NewWindow, Windowing};
+use neo_desktop::control::{Args, Commands, Control};
 use neo_desktop::ui::{nav_item, notice, section, setting, split};
 use neo_desktop::{Appearance, Desktop, SchemePref};
+use serde_json::json;
 
 mod bluetooth;
 mod color;
@@ -124,6 +126,8 @@ impl Picker {
 
 struct Settings {
     desktop: Desktop,
+    /// Its commands, and the keys, rules and hooks of the settings files.
+    control: Control<Msg>,
     page: Page,
     about: About,
     error: Option<String>,
@@ -261,6 +265,64 @@ enum Msg {
     Scroller(bool, Option<pointing::Status>, Scrolling),
 }
 
+/// What Settings can be asked to do by name: from a key in its settings
+/// file, a hook, or `neo run settings.…`.
+fn commands() -> Commands<Msg> {
+    Commands::new("neo-settings", "settings")
+        .with("page", "NAME", "Goes to the page called NAME: appearance, windows, sound, network, bluetooth, trackpad, mouse, notifications, startup, shortcuts, accessibility or about.", |a| Ok(Msg::Page(one_of(a, 0, &Page::ALL, |p| p.name())?)))
+        .with("scheme", "auto|light|dark", "Makes windows light, dark, or whatever the system prefers.", |a| Ok(Msg::Scheme(one_of(a, 0, &SchemePref::ALL, scheme_name)?)))
+        .with("accent", "royal|teal|coral|amber|#RRGGBB", "Makes the accent one of the four, or a colour of one's own by its code.", |a| {
+            let named = a.text(0)?;
+            let preset = Accent::PRESETS.into_iter().find(|p| accent_name(*p).eq_ignore_ascii_case(named.trim()));
+            preset.or_else(|| color::parse_hex(&named).map(Accent::from_color)).map(Msg::Accent).ok_or_else(|| format!("settings.accent takes royal, teal, coral, amber or a colour's code such as #3f5bc4, not “{named}”"))
+        })
+        .add("accent.pick", "Opens the picker for an accent of one's own colour, or puts it away.", || Msg::PickAccent)
+        .add("accent.sample", "Picks the accent off the screen.", || Msg::Sample)
+        .with("radius", "POINTS", "Sets how round the corners of things are.", |a| Ok(Msg::Radius(a.number(0)? as f32)))
+        .with("glass", "true|false", "Makes windows glass, or solid.", |a| Ok(Msg::Glass(a.flag(0)?)))
+        .with("text-scale", "SCALE", "Sets how large text is: 1 is the usual size, 1.15 large and 1.3 larger.", |a| Ok(Msg::TextScale(a.number(0)? as f32)))
+        .with("reduce-motion", "true|false", "Has things move less, or as usual.", |a| Ok(Msg::ReduceMotion(a.flag(0)?)))
+        .with("wallpaper", "PATH", "Puts the picture at PATH on the desktop.", |a| Ok(Msg::Wallpaper(a.path(0)?)))
+        .add("wallpaper.choose", "Chooses a picture of one's own for the desktop.", || Msg::ChoosePicture)
+        .with("volume", "LEVEL", "Sets how loud sound comes out, from 0 to 1.", |a| Ok(Msg::Volume(a.number(0)?.clamp(0.0, 1.0) as f32)))
+        .with("mute", "true|false", "Mutes the sound that comes out, or unmutes it.", |a| Ok(Msg::Mute(a.flag(0)?)))
+        .with("windows.mode", "floating|tiling", "Leaves windows where they are put, or tiles them.", |a| Ok(Msg::WindowMode(one_of(a, 0, &[Mode::Floating, Mode::Tiling], |m| if m == Mode::Floating { "floating" } else { "tiling" })?)))
+        .with("windows.layout", "master-stack|columns|grid|monocle", "Sets how tiled windows share the screen.", |a| Ok(Msg::WindowLayout(one_of(a, 0, &Layout::ALL, Layout::id)?)))
+        .add("notification.try", "Sends a notification, to see how they look.", || Msg::TryNotification)
+        .add("open-file", "Opens neo.toml, to change settings by hand.", || Msg::OpenSettingsFile)
+        .event("page", "page", "A page of Settings was gone to.")
+        .event("appearance-changed", "scheme, accent", "How Neo looks was changed and saved, for every app to follow.")
+        .event("wallpaper-changed", "path", "A picture was put on the desktop.")
+        .event("windows-changed", "mode, layout", "How windows are laid out was changed and saved, for NeoShell to follow.")
+        .desktop(Msg::Desktop)
+}
+
+/// The one of `all` whose name is argument `i`, in any case.
+fn one_of<T: Copy>(a: &Args, i: usize, all: &[T], name: impl Fn(T) -> &'static str) -> Result<T, String> {
+    let given = a.text(i)?;
+    all.iter().copied().find(|t| name(*t).eq_ignore_ascii_case(given.trim())).ok_or_else(|| format!("“{given}” is none of {}", all.iter().map(|t| name(*t).to_lowercase()).collect::<Vec<_>>().join(", ")))
+}
+
+/// A scheme's name, as `settings.scheme` takes it.
+fn scheme_name(s: SchemePref) -> &'static str {
+    match s {
+        SchemePref::Auto => "auto",
+        SchemePref::Light => "light",
+        SchemePref::Dark => "dark",
+    }
+}
+
+/// An accent's name, as `settings.accent` takes it; its code if it has none.
+fn accent_name(a: Accent) -> String {
+    match a {
+        Accent::Royal => "royal".into(),
+        Accent::Teal => "teal".into(),
+        Accent::Coral => "coral".into(),
+        Accent::Amber => "amber".into(),
+        Accent::Custom { .. } => color::hex(a.swatch()).to_lowercase(),
+    }
+}
+
 /// How large a picture is shown to choose it by, how many go across, and
 /// the room between them.
 const TILE: (f32, f32) = (146.0, 91.0);
@@ -283,6 +345,7 @@ impl Settings {
     fn new() -> Self {
         Self {
             desktop: Desktop::load(),
+            control: Control::new(commands()),
             page: Page::Appearance,
             about: About::gather(),
             error: None,
@@ -441,15 +504,24 @@ impl Settings {
 
     /// Changes how windows are laid out, and keeps it: NeoShell follows.
     fn arrange(&mut self, f: impl FnOnce(&mut Windowing)) {
+        let before = self.windowing.clone();
         f(&mut self.windowing);
         self.windows_changed = Some(std::time::Instant::now());
         self.error = self.windowing.save().err().map(|e| format!("Could not save {}: {e}", Windowing::path().display()));
+        if self.windowing != before && self.error.is_none() {
+            let mode = if self.windowing.mode == Mode::Floating { "floating" } else { "tiling" };
+            self.control.emit("windows-changed", json!({ "mode": mode, "layout": self.windowing.layout.id() }));
+        }
     }
 
     fn change(&mut self, f: impl FnOnce(&mut Appearance)) {
         let mut a = self.desktop.appearance;
         f(&mut a);
+        let changed = a != self.desktop.appearance;
         self.error = self.desktop.save(a).err().map(|e| format!("Could not save {}: {e}", Appearance::path().display()));
+        if changed && self.error.is_none() {
+            self.control.emit("appearance-changed", json!({ "scheme": scheme_name(a.scheme), "accent": accent_name(a.accent) }));
+        }
     }
 }
 
@@ -473,9 +545,14 @@ impl App for Settings {
     }
 
     fn start(&mut self, proxy: Proxy<Msg>) {
+        self.control.start(proxy.clone());
         self.proxy = Some(proxy);
         // The page it opens on has things to look up too.
         self.arrive();
+    }
+
+    fn on_key(&self, k: &KeyEvent) -> Option<Msg> {
+        self.control.on_key(k, None)
     }
 
     fn subscriptions(&self) -> Vec<Subscription<Msg>> {
@@ -500,9 +577,13 @@ impl App for Settings {
                 self.page = p;
                 self.error = None;
                 self.arrive();
+                self.control.emit("page", json!({ "page": p.name().to_lowercase() }));
             }
             Msg::Wallpaper(path) => match self.set_wallpaper(&path) {
-                Ok(()) => (self.wallpaper, self.error) = (Some(path), None),
+                Ok(()) => {
+                    self.control.emit("wallpaper-changed", json!({ "path": std::path::absolute(&path).unwrap_or_else(|_| path.clone()).to_string_lossy() }));
+                    (self.wallpaper, self.error) = (Some(path), None);
+                }
                 Err(e) => self.error = Some(e),
             },
             Msg::ChoosePicture => {
@@ -760,6 +841,15 @@ impl App for Settings {
             }
             Msg::Poll => {
                 self.desktop.poll();
+                if self.control.poll()
+                    && let Some(first) = self.control.problems().first()
+                {
+                    self.error = Some(first.clone());
+                }
+                // A key or a hook named a command that could not be run.
+                if let Some(why) = self.control.take_failure() {
+                    self.error = Some(why);
+                }
             }
         }
     }
@@ -1261,6 +1351,22 @@ fn snapshots(dir: std::path::PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_command_is_a_message() {
+        use neo_desktop::control::Invocation;
+        let commands = commands();
+        for info in commands.commands().filter(|i| i.args.is_empty()) {
+            assert!(commands.resolve(&Invocation::new(&info.name)).is_ok(), "{} runs", info.name);
+        }
+        let run = |name: &str, arg: &str| commands.resolve(&Invocation { name: name.into(), args: vec![arg.into()] });
+        assert!(matches!(run("settings.page", "Sound"), Ok(Msg::Page(Page::Sound))));
+        assert!(matches!(run("settings.scheme", "dark"), Ok(Msg::Scheme(SchemePref::Dark))));
+        assert!(matches!(run("settings.accent", "teal"), Ok(Msg::Accent(Accent::Teal))));
+        assert!(matches!(run("settings.accent", "#3f5bc4"), Ok(Msg::Accent(Accent::Custom { .. }))));
+        assert!(matches!(run("settings.windows.layout", "grid"), Ok(Msg::WindowLayout(Layout::Grid))));
+        assert!(run("settings.page", "kitchen").is_err(), "a page there is not");
+    }
 
     #[test]
     fn changes_reach_other_apps() {

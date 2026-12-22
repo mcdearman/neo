@@ -15,13 +15,17 @@
 use std::path::PathBuf;
 
 use neo::prelude::*;
-use neo::{Proxy, Size};
+use neo::{KeyEvent, Proxy, Size};
+use neo_desktop::control::{Commands, Control};
 use neo_desktop::fs::home_dir;
 use neo_desktop::Desktop;
 use neo_term::{Program, Shell, TermMsg};
+use serde_json::json;
 
 struct Terminal {
     desktop: Desktop,
+    /// Its commands, and the keys, rules and hooks of the settings files.
+    control: Control<Msg>,
     shell: Shell,
 }
 
@@ -34,9 +38,22 @@ enum Msg {
     Desktop(neo_desktop::DesktopMsg),
 }
 
+/// What NeoTerm can be asked to do by name: from a key in its settings
+/// file, a hook, or `neo run terminal.…`. The terminal takes most keys for
+/// the shell, so a key binding counts only for a press it leaves alone.
+fn commands() -> Commands<Msg> {
+    Commands::new("neo-terminal", "terminal")
+        .with("type", "TEXT", "Types TEXT into the shell, as if at the keyboard; end it with a new line to run it.", |a| Ok(Msg::Term(TermMsg::Reply(a.text(0)?))))
+        .add("restart", "Starts a new shell in place of the one there, as New session does.", || Msg::Term(TermMsg::Restart))
+        .event("title", "title", "The program in the terminal set its title, or took it back; an empty title for that.")
+        .event("exited", "code", "The shell ended, with its exit code if it gave one.")
+        .event("restarted", "path", "A new shell was started, in the folder at path.")
+        .desktop(Msg::Desktop)
+}
+
 impl Terminal {
     fn new(cwd: PathBuf, program: Option<Program>) -> Self {
-        Self { desktop: Desktop::load(), shell: Shell::new(cwd, program) }
+        Self { desktop: Desktop::load(), control: Control::new(commands()), shell: Shell::new(cwd, program) }
     }
 }
 
@@ -60,6 +77,7 @@ impl App for Terminal {
     }
 
     fn start(&mut self, proxy: Proxy<Msg>) {
+        self.control.start(proxy.clone());
         self.shell.start(move |m| {
             proxy.send(Msg::Term(m));
         });
@@ -69,14 +87,33 @@ impl App for Terminal {
         vec![Desktop::subscription(Msg::Poll)]
     }
 
+    fn on_key(&self, k: &KeyEvent) -> Option<Msg> {
+        self.control.on_key(k, None)
+    }
+
     fn update(&mut self, m: Msg) {
         match m {
-            Msg::Term(m) => self.shell.update(m),
+            Msg::Term(m) => {
+                let event = match &m {
+                    TermMsg::Title(t) => Some(("title", json!({ "title": t.clone().unwrap_or_default() }))),
+                    TermMsg::Exited(code) => Some(("exited", json!({ "code": code }))),
+                    _ => None,
+                };
+                let restart = matches!(m, TermMsg::Restart);
+                self.shell.update(m);
+                if let Some((name, fields)) = event {
+                    self.control.emit(name, fields);
+                }
+                if restart && self.shell.running() {
+                    self.control.emit("restarted", json!({ "path": self.shell.cwd.display().to_string() }));
+                }
+            }
             Msg::Desktop(m) => {
                 self.desktop.update(m);
             }
             Msg::Poll => {
                 self.desktop.poll();
+                self.control.poll();
             }
         }
     }
@@ -129,5 +166,27 @@ sleep 5"#;
         let path = dir.join(format!("{name}.png"));
         h.save_png(&path, 1.0).expect("write png");
         println!("wrote {}", path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neo_desktop::control::Invocation;
+
+    #[test]
+    fn every_command_that_takes_nothing_resolves() {
+        let c = commands();
+        for info in c.commands().filter(|i| i.args.is_empty()) {
+            assert!(c.resolve(&Invocation::new(&info.name)).is_ok(), "{} did not resolve", info.name);
+        }
+    }
+
+    #[test]
+    fn type_hands_its_text_to_the_shell() {
+        let c = commands();
+        let run = Invocation { name: "terminal.type".into(), args: vec![json!("ls\n")] };
+        assert!(matches!(c.resolve(&run), Ok(Msg::Term(TermMsg::Reply(t))) if t == "ls\n"));
+        assert!(c.resolve(&Invocation::new("terminal.type")).is_err_and(|e| e.contains("needs text")));
     }
 }

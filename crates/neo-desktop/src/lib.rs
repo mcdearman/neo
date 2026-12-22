@@ -30,6 +30,7 @@ pub mod apollo;
 mod appearance;
 pub mod autostart;
 pub mod config;
+pub mod control;
 pub mod fs;
 pub mod notify;
 pub mod pointing;
