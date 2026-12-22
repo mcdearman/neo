@@ -23,6 +23,8 @@ mod side;
 use neo::prelude::*;
 use neo::{Color, Key, KeyEvent, Proxy, Size};
 use neo_desktop::Desktop;
+use neo_desktop::control::{Args, Commands, Control};
+use serde_json::json;
 
 // ---------------------------------------------------------------------------
 // Sample project, shown when no folder is given.
@@ -260,6 +262,8 @@ struct NeoCode {
     page: side::Page,
     side_shown: bool,
     source: side::Source,
+    /// Its commands, and the keys, rules and hooks of the settings files.
+    control: Control<Msg>,
 }
 
 #[derive(Clone, Debug)]
@@ -334,6 +338,85 @@ enum Msg {
     /// See whether the mouse has rested on a word long enough.
     HoverTick,
     PopupKey(PopupKey),
+    /// Open the file or folder at this path, the file at this line
+    /// (counted from zero) if one is given. A relative path is the open
+    /// folder's.
+    OpenPath(PathBuf, Option<usize>),
+    /// Close the tab in front.
+    CloseActive,
+    /// Set or clear a breakpoint on the caret's line.
+    BreakpointHere,
+}
+
+/// A tab counted from 1, as people count them, made an index.
+fn tab_number(a: &Args, i: usize) -> Result<usize, String> {
+    let n = a.number(i)?;
+    if n < 1.0 { Err(format!("tabs are counted from 1, so there is no tab {n}")) } else { Ok(n as usize - 1) }
+}
+
+/// What NeoCode can be asked to do by name: from a key in its settings
+/// file, a hook, or `neo run code.…`.
+fn commands() -> Commands<Msg> {
+    Commands::new("neo-code", "code")
+        .with("open", "PATH [LINE]", "Opens the file at PATH, at LINE if given, or the folder at PATH. A relative PATH is in the open folder.", |a| {
+            let line = a.optional(1, Args::number)?.map(|n| (n.max(1.0) as usize) - 1);
+            Ok(Msg::OpenPath(a.path(0)?, line))
+        })
+        .with("folder.open", "[PATH]", "Opens the folder at PATH in place of this one, or asks which folder to open.", |a| Ok(a.optional(0, Args::path)?.map_or(Msg::OpenFolder, Msg::Folder)))
+        .add("save", "Saves the file in front.", || Msg::Save)
+        .with("close", "[N]", "Closes the Nth tab, or the one in front.", |a| Ok(if a.get(0).is_some_and(|v| !v.is_null()) { Msg::Close(tab_number(a, 0)?) } else { Msg::CloseActive }))
+        .with("tab.select", "N", "Brings the Nth tab to the front.", |a| Ok(Msg::Select(tab_number(a, 0)?)))
+        .add("edit.undo", "Undoes the last change to the file in front.", || Msg::Edit(Action::Undo))
+        .add("edit.redo", "Does again the change last undone.", || Msg::Edit(Action::Redo))
+        .add("edit.select-all", "Selects the whole of the file in front.", || Msg::Edit(Action::SelectAll))
+        .add("format", "Has the language server lay out the file in front.", || Msg::Ask(intel::Ask::Format))
+        .add("hover", "Says what the word at the caret is, as the language server knows it.", || Msg::Ask(intel::Ask::Hover))
+        .add("goto.definition", "Goes to where the word at the caret is defined.", || Msg::Ask(intel::Ask::Definition))
+        .add("complete", "Offers ways to finish the word at the caret.", || Msg::Ask(intel::Ask::Complete))
+        .add("back", "Goes back to where the last jump to a definition was made from.", || Msg::Back)
+        .add("side.toggle", "Shows the side pane, or puts it away.", || Msg::ToggleSide)
+        .add("side.explorer", "Shows the Explorer in the side pane, or puts the pane away if it is showing.", || Msg::Page(side::Page::Explorer))
+        .add("side.source-control", "Shows Source Control in the side pane, or puts the pane away if it is showing.", || Msg::Page(side::Page::SourceControl))
+        .add("terminal.toggle", "Shows the terminal under the editor, or puts it away.", || Msg::ToggleTerminal)
+        .add("appearance.toggle", "Makes the window dark if it is light, and light if it is dark.", || Msg::ToggleScheme)
+        .with("keymap", "standard|vim|helix", "Edits with standard keys, or Vim's or Helix's.", |a| {
+            let name = a.text(0)?;
+            KEYMAPS.iter().position(|(_, n)| n.eq_ignore_ascii_case(&name)).map(Msg::Keys).ok_or_else(|| format!("code.keymap takes standard, vim or helix, not {name}"))
+        })
+        .with("colours", "NAME", "Colours code by the scheme named NAME, as the Colours setting does.", |a| {
+            let name = a.text(0)?;
+            neo::Syntax::ALL.iter().position(|s| s.name().eq_ignore_ascii_case(&name)).map(Msg::Colours).ok_or_else(|| format!("code.colours takes one of {}, not {name}", neo::Syntax::ALL.map(|s| s.name().to_ascii_lowercase()).join(", ")))
+        })
+        .add("settings.edit", "Opens NeoCode's settings file in a tab, to edit.", || Msg::OpenSettings)
+        .add("debug.continue", "Starts debugging the file in front, or carries on from where it is stopped.", || Msg::Debug(debug::Step::Go))
+        .add("debug.pause", "Stops the program being debugged where it is.", || Msg::Debug(debug::Step::Pause))
+        .add("debug.stop", "Ends debugging.", || Msg::Debug(debug::Step::Stop))
+        .add("debug.step-over", "Runs the stopped program to the next line.", || Msg::Debug(debug::Step::Over))
+        .add("debug.step-into", "Runs the stopped program into the call on its line.", || Msg::Debug(debug::Step::In))
+        .add("debug.step-out", "Runs the stopped program until the function it is in returns.", || Msg::Debug(debug::Step::Out))
+        .add("debug.breakpoint", "Sets or clears a breakpoint on the caret's line.", || Msg::BreakpointHere)
+        .add("run.stop", "Stops what was last run from a lens.", || Msg::RunStop)
+        .add("run.again", "Runs again what was last run from a lens.", || Msg::RunAgain)
+        .add("run.close", "Stops what was last run from a lens, and puts its output away.", || Msg::RunClose)
+        .add("git.refresh", "Reads again which files have changed since the last commit.", || Msg::Git(side::GitDo::Refresh))
+        .add("git.stage-all", "Stages every changed file.", || Msg::Git(side::GitDo::StageAll))
+        .add("git.unstage-all", "Unstages every staged file.", || Msg::Git(side::GitDo::UnstageAll))
+        .with("git.message", "TEXT", "Puts TEXT in the commit message, in place of what is there.", |a| Ok(Msg::GitMessage(a.text(0)?)))
+        .add("git.commit", "Commits what is staged, with the commit message.", || Msg::Git(side::GitDo::Commit))
+        .add("git.push", "Pushes the branch.", || Msg::Git(side::GitDo::Push))
+        .add("git.pull", "Pulls the branch.", || Msg::Git(side::GitDo::Pull))
+        .event("opened", "path, language", "A file was opened in a tab.")
+        .event("saved", "path, language", "The file in front was saved.")
+        .event("closed", "path, language", "A tab was closed.")
+        .event("folder-opened", "path", "A folder was opened in place of the one before.")
+        .desktop(Msg::Desktop)
+}
+
+/// What an event says of a tab: its file, its whole path if it is on
+/// disk, and its language.
+fn tab_fields(t: &Tab) -> serde_json::Value {
+    let path = t.disk.as_ref().map_or_else(|| t.path.clone(), |p| p.to_string_lossy().into_owned());
+    json!({ "path": path, "language": t.language.name() })
 }
 
 impl NeoCode {
@@ -353,7 +436,7 @@ impl NeoCode {
             }
             nodes.push(Node { name: parts[parts.len() - 1].into(), path: path.to_string(), depth: parts.len() - 1, dir: false, expanded: false, source: Some(Source::Memory(text)) });
         }
-        let mut app = Self { project: "aurora".into(), nodes, tabs: vec![], active: None, dark: None, toast: None, keymap: Keymap::Vim, root: None, desktop: Desktop::load(), servers: intel::Servers::default(), run: None, runs: 0, runs_commands: !cfg!(test), settings: Default::default(), settings_seen: [None, None], config: None, recent: vec![], debug: None, debugs: 0, breakpoints: Default::default(), asking: None, debug_args: Default::default(), meadow: None, terminal: None, terminal_shown: false, editor_focus: 0, jumps: vec![], page: side::Page::Explorer, side_shown: true, source: Default::default() };
+        let mut app = Self { project: "aurora".into(), nodes, tabs: vec![], active: None, dark: None, toast: None, keymap: Keymap::Vim, root: None, desktop: Desktop::load(), servers: intel::Servers::default(), run: None, runs: 0, runs_commands: !cfg!(test), settings: Default::default(), settings_seen: [None, None], config: None, recent: vec![], debug: None, debugs: 0, breakpoints: Default::default(), asking: None, debug_args: Default::default(), meadow: None, terminal: None, terminal_shown: false, editor_focus: 0, jumps: vec![], page: side::Page::Explorer, side_shown: true, source: Default::default(), control: Control::new(commands()) };
         for p in ["src/main.rs", "src/solar.rs", "Cargo.toml"] {
             if let Some(i) = app.nodes.iter().position(|n| n.path == p) {
                 app.update(Msg::Open(i));
@@ -394,7 +477,7 @@ impl NeoCode {
     fn folder(root: &Path) -> Self {
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let (project, nodes) = Self::load(&root);
-        Self { project, nodes, tabs: vec![], active: None, dark: None, toast: None, keymap: Keymap::Vim, root: Some(root), desktop: Desktop::load(), servers: intel::Servers::default(), run: None, runs: 0, runs_commands: !cfg!(test), settings: Default::default(), settings_seen: [None, None], config: None, recent: vec![], debug: None, debugs: 0, breakpoints: Default::default(), asking: None, debug_args: Default::default(), meadow: None, terminal: None, terminal_shown: false, editor_focus: 0, jumps: vec![], page: side::Page::Explorer, side_shown: true, source: Default::default() }
+        Self { project, nodes, tabs: vec![], active: None, dark: None, toast: None, keymap: Keymap::Vim, root: Some(root), desktop: Desktop::load(), servers: intel::Servers::default(), run: None, runs: 0, runs_commands: !cfg!(test), settings: Default::default(), settings_seen: [None, None], config: None, recent: vec![], debug: None, debugs: 0, breakpoints: Default::default(), asking: None, debug_args: Default::default(), meadow: None, terminal: None, terminal_shown: false, editor_focus: 0, jumps: vec![], page: side::Page::Explorer, side_shown: true, source: Default::default(), control: Control::new(commands()) }
     }
 
     /// The folder a file belongs to: the nearest one above it that looks
@@ -470,6 +553,7 @@ impl NeoCode {
         self.tabs.clear();
         self.active = None;
         Self::remember(&dir);
+        self.control.emit("folder-opened", json!({ "path": dir.to_string_lossy() }));
         self.root = Some(dir);
         // The servers were started for the old folder.
         self.servers.reset();
@@ -585,6 +669,7 @@ impl NeoCode {
                 doc.set_keymap(self.keymap);
                 self.tabs.push(Tab { saved: doc.revision(), doc, language: Language::from_path(&node.name), name: node.name, path: node.path, disk, server: None, version: 0, synced: 0, diagnostics: vec![], tokens: std::rc::Rc::from([]), popup: None, lenses: vec![], pointed: None, hover_for: None });
                 self.active = Some(self.tabs.len() - 1);
+                self.control.emit("opened", tab_fields(&self.tabs[self.tabs.len() - 1]));
                 self.lsp_open(self.tabs.len() - 1);
             }
             Msg::ToggleDir(i) => self.nodes[i].expanded = !self.nodes[i].expanded,
@@ -596,6 +681,7 @@ impl NeoCode {
             Msg::Close(i) => {
                 if i < self.tabs.len() {
                     self.lsp_closing(i);
+                    self.control.emit("closed", tab_fields(&self.tabs[i]));
                     self.tabs.remove(i);
                     self.active = if self.tabs.is_empty() {
                         None
@@ -648,6 +734,17 @@ impl NeoCode {
                 }
             }
             Msg::Folder(dir) => self.open_folder(&dir),
+            Msg::OpenPath(path, line) => self.open_path(&path, line),
+            Msg::CloseActive => {
+                if let Some(i) = self.active {
+                    self.apply(Msg::Close(i));
+                }
+            }
+            Msg::BreakpointHere => {
+                if let Some(line) = self.active_tab().map(|t| t.doc.cursor().line) {
+                    self.toggle_breakpoint(line);
+                }
+            }
             Msg::Dropped(paths) => {
                 if let Some(first) = paths.first() {
                     self.open_dropped(first);
@@ -739,6 +836,7 @@ impl NeoCode {
                 match result {
                     Ok(msg) => {
                         t.saved = t.doc.revision();
+                        self.control.emit("saved", tab_fields(t));
                         let settings = t.disk.as_deref().is_some_and(|p| settings_files.iter().any(|f| f == p));
                         self.toast = Some(msg);
                         // Saving the settings is how they are changed.
@@ -767,6 +865,15 @@ impl NeoCode {
             }
             Msg::Poll => {
                 self.desktop.poll();
+                if self.control.poll()
+                    && let Some(first) = self.control.problems().first()
+                {
+                    self.toast = Some(first.clone());
+                }
+                // A key or a hook named a command that could not be run.
+                if let Some(why) = self.control.take_failure() {
+                    self.toast = Some(why);
+                }
                 // The settings changed in the file by hand, in another editor say.
                 let stamp = self.settings_stamp();
                 if stamp != self.settings_seen {
@@ -809,6 +916,7 @@ impl App for NeoCode {
     }
 
     fn start(&mut self, proxy: Proxy<Msg>) {
+        self.control.start(proxy.clone());
         self.find_servers(proxy);
     }
 
@@ -873,6 +981,11 @@ impl App for NeoCode {
     }
 
     fn on_key(&self, k: &KeyEvent) -> Option<Msg> {
+        // The user's own keys from the settings file come first. The editor
+        // has had the key already, so these are keys it left alone.
+        if let Some(m) = self.control.on_key(k, self.mode()) {
+            return Some(m);
+        }
         // Ctrl+Tab goes to the terminal and back, on every system.
         if k.key == Key::Tab && k.modifiers.ctrl {
             return Some(Msg::ToggleTerminal);
@@ -1220,6 +1333,51 @@ impl NeoCode {
         doc.set_keymap(self.keymap);
         self.tabs.push(Tab { saved: doc.revision(), doc, language: Language::from_path(&name), name, path: key, disk: Some(file.to_path_buf()), server: None, version: 0, synced: 0, diagnostics: vec![], tokens: std::rc::Rc::from([]), popup: None, lenses: vec![], pointed: None, hover_for: None });
         self.active = Some(self.tabs.len() - 1);
+        self.control.emit("opened", tab_fields(&self.tabs[self.tabs.len() - 1]));
+    }
+
+    /// Opens a file by its path, at a line counted from zero if one is
+    /// given, or a folder in place of this one. A relative path is the
+    /// open folder's, or one of the sample project's files.
+    fn open_path(&mut self, path: &Path, line: Option<usize>) {
+        let full = match &self.root {
+            Some(root) if path.is_relative() => root.join(path),
+            _ => path.to_path_buf(),
+        };
+        if full.is_dir() {
+            return self.open_folder(&full);
+        }
+        let opened = match self.nodes.iter().position(|n| !n.dir && Path::new(&n.path) == path) {
+            Some(i) => {
+                self.apply(Msg::Open(i));
+                self.active_tab().is_some_and(|t| Path::new(&t.path) == path)
+            }
+            None => self.show_file(&full),
+        };
+        if !opened {
+            self.toast = Some(format!("{} is not there to open.", path.display()));
+            return;
+        }
+        let Some(line) = line else { return };
+        let Some(t) = self.active.and_then(|i| self.tabs.get_mut(i)) else { return };
+        let line = line.min(t.doc.line_count().saturating_sub(1));
+        t.doc.apply(Action::Click { pos: Pos::new(line, 0), select: false });
+    }
+
+    /// The editor's mode, as `[keys.normal]` and the like name it in the
+    /// settings file: `normal`, `insert` or `select`, which Vim's Visual
+    /// modes count as. None with standard keys.
+    fn mode(&self) -> Option<&'static str> {
+        if self.keymap == Keymap::Plain {
+            return None;
+        }
+        // With no file open the modal keys are as good as in Normal mode.
+        let Some(status) = self.active_tab().and_then(|t| t.doc.mode_status()) else { return Some("normal") };
+        Some(match status.label {
+            "NORMAL" | "NOR" => "normal",
+            "INSERT" | "INS" => "insert",
+            _ => "select",
+        })
     }
 
     /// Code's own rows for the settings panel.
@@ -1417,6 +1575,56 @@ mod tests {
 
     fn label(h: &Harness<NeoCode>) -> Option<&'static str> {
         h.app().active_tab().and_then(|t| t.doc.mode_status()).map(|s| s.label)
+    }
+
+    #[test]
+    fn every_command_that_takes_nothing_resolves() {
+        use neo_desktop::control::Invocation;
+        let all = commands();
+        for info in all.commands().filter(|i| i.args.is_empty()) {
+            assert!(all.resolve(&Invocation::new(&info.name)).is_ok(), "{} did not resolve", info.name);
+        }
+    }
+
+    #[test]
+    fn commands_with_arguments_read_them() {
+        use neo_desktop::control::Invocation;
+        let all = commands();
+        let run = |name: &str, args: Vec<serde_json::Value>| {
+            let mut i = Invocation::new(name);
+            i.args = args;
+            all.resolve(&i)
+        };
+        assert!(matches!(run("code.open", vec!["src/main.rs".into(), 12.into()]), Ok(Msg::OpenPath(p, Some(11))) if p == Path::new("src/main.rs")));
+        assert!(matches!(run("code.open", vec!["src/main.rs".into()]), Ok(Msg::OpenPath(_, None))));
+        assert!(run("code.open", vec![]).is_err());
+        assert!(matches!(run("code.keymap", vec!["Helix".into()]), Ok(Msg::Keys(2))));
+        assert!(run("code.keymap", vec!["emacs".into()]).is_err());
+        assert!(matches!(run("code.close", vec![]), Ok(Msg::CloseActive)));
+        assert!(matches!(run("code.close", vec![2.into()]), Ok(Msg::Close(1))));
+        assert!(run("code.tab.select", vec![0.into()]).is_err());
+        assert!(matches!(run("code.folder.open", vec![]), Ok(Msg::OpenFolder)));
+    }
+
+    #[test]
+    fn open_by_path_goes_to_the_line() {
+        let mut app = NeoCode::sample();
+        app.update(Msg::OpenPath(PathBuf::from("src/solar.rs"), Some(4)));
+        let t = app.active_tab().expect("the file opens");
+        assert_eq!((t.path.as_str(), t.doc.cursor().line), ("src/solar.rs", 4));
+        app.update(Msg::OpenPath(PathBuf::from("src/nowhere.rs"), None));
+        assert!(app.toast.as_deref().is_some_and(|t| t.contains("not there")));
+    }
+
+    #[test]
+    fn the_mode_is_named_as_the_settings_file_names_it() {
+        let mut app = NeoCode::sample();
+        app.update(Msg::Keys(0));
+        assert_eq!(app.mode(), None);
+        app.update(Msg::Keys(1));
+        assert_eq!(app.mode(), Some("normal"));
+        app.update(Msg::Keys(2));
+        assert_eq!(app.mode(), Some("normal"));
     }
 
     #[test]

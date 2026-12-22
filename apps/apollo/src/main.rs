@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use neo::prelude::*;
-use neo::{Image, Point, Rect, Size};
+use neo::{Image, KeyEvent, Point, Rect, Size};
 use neo_apollo_core::assistant::{self, Answer};
 use neo_apollo_core::index::{self, Progress};
 use neo_apollo_core::key;
@@ -28,8 +28,10 @@ use neo_apollo_core::model::{Model, Ollama, Role, Turn};
 use neo_apollo_core::settings::{Folder, Settings};
 use neo_apollo_core::store::{Hit, Kind, Memory, Stats, Store, Word};
 use neo_apollo_core::warden::{self, Warning};
+use neo_desktop::control::{Args, Commands, Control};
 use neo_desktop::ui::{nav_item, notice, section, setting, split};
 use neo_desktop::{Desktop, DesktopMsg};
+use serde_json::json;
 
 mod agents;
 mod cloud;
@@ -158,6 +160,8 @@ type Check = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 struct Apollo {
     desktop: Desktop,
+    /// Its commands, and the keys, rules and hooks of the settings files.
+    control: Control<Msg>,
     settings: Settings,
     /// Where settings are kept. Tests and snapshots keep none.
     settings_file: Option<PathBuf>,
@@ -314,6 +318,9 @@ enum Msg {
     Lock,
     Query(String),
     Search,
+    /// Search the memory for this, on the Memory page: a search from
+    /// outside the window.
+    SearchFor(String),
     Asked(String, Result<Vec<f32>, String>),
     Kind(Option<Kind>),
     Word(String),
@@ -385,6 +392,63 @@ enum Msg {
     RemoveFolder(usize),
     RememberTalk(bool),
     ReadAutomatically(bool),
+}
+
+/// What Apollo can be asked to do by name: from a key in its settings
+/// file, a hook, or `neo run apollo.…`. Questions from the search bar and
+/// `--ask` come in on a socket of their own, as before.
+fn commands() -> Commands<Msg> {
+    Commands::new("neo-apollo", "apollo")
+        .with("ask", "TEXT", "Asks Apollo TEXT, as a question from the search bar is asked.", |a| Ok(Msg::Ask(a.text(0)?)))
+        .add("stop", "Stops the answer being given.", || Msg::StopAnswer)
+        .add("new-conversation", "Starts a new conversation.", || Msg::NewTalk)
+        .with("page", "ask|memory|sources|activity|agents", "Goes to that page.", |a| Ok(Msg::Page(page_named(&a.text(0)?)?)))
+        .add("show", "Brings the window back into sight.", || Msg::Tray(TrayAction::Open))
+        .add("hide", "Puts the window out of sight, with Apollo still running.", || Msg::Hide)
+        .add("quit", "Quits Apollo.", || Msg::Quit)
+        .add("unlock", "Asks for the login to unlock the memory.", || Msg::Unlock)
+        .add("lock", "Locks the memory.", || Msg::Lock)
+        .with("search", "TEXT", "Searches the unlocked memory for TEXT, by meaning, on the Memory page.", |a| Ok(Msg::SearchFor(a.text(0)?)))
+        .with("kind", "photo|video|document|conversation|note|folder|audio|all", "Lists only memories of that kind on the Memory page, or every kind.", |a| Ok(Msg::Kind(kind_named(&a.text(0)?)?)))
+        .add("clear", "Clears the search and the words picked on the Memory page.", || Msg::Clear)
+        .add("back", "Steps back through the words picked.", || Msg::Back)
+        .add("forward", "Steps forward again through the words picked.", || Msg::Forward)
+        .add("read", "Reads the folders now, for what is new, changed or gone.", || Msg::Read)
+        .add("read.stop", "Stops the reading under way.", || Msg::StopReading)
+        .add("add-folder", "Asks for a folder to add to those Apollo reads.", || Msg::AddFolder)
+        .with("read-automatically", "true|false", "Reads the folders by itself, as they change, or only when asked.", |a| Ok(Msg::ReadAutomatically(a.flag(0)?)))
+        .with("remember-conversations", "true|false", "Keeps what is asked and answered in the memory, or not.", |a| Ok(Msg::RememberTalk(a.flag(0)?)))
+        .with("background", "true|false", "Keeps Apollo ready, out of sight, when the window is closed, or quits with it.", |a| Ok(Msg::Background(a.flag(0)?)))
+        .with("warn", "true|false", "Warns of the computer running short of memory or disk, or not.", |a| Ok(Msg::WarnMe(a.flag(0)?)))
+        .with("stay-unlocked", "MINUTES", "How long the memory stays unlocked unused; 0 for until Apollo quits.", |a| Ok(Msg::StayUnlocked(Args::number(a, 0)?.max(0.0) as u32)))
+        .event("asked", "question", "A question was put to the model.")
+        .event("answered", "question, answer", "The model answered a question.")
+        .event("unlocked", "", "The memory was unlocked.")
+        .event("locked", "", "The memory was locked.")
+        .event("read-done", "read, listed, failed, forgotten", "A reading of the folders ended, with how many files were read, only listed, could not be, and were forgotten.")
+        .event("folder-added", "path", "A folder was added to those Apollo reads.")
+        .desktop(Msg::Desktop)
+}
+
+/// The page with this name, as the `apollo.page` command takes it.
+fn page_named(name: &str) -> Result<Page, String> {
+    Ok(match name.trim().to_ascii_lowercase().as_str() {
+        "ask" => Page::Ask,
+        "memory" => Page::Memory,
+        "sources" => Page::Sources,
+        "activity" => Page::Activity,
+        "agents" => Page::Agents,
+        other => return Err(format!("apollo.page has no page “{other}”: ask, memory, sources, activity or agents")),
+    })
+}
+
+/// The kind with this name, as the `apollo.kind` command takes it; `all`
+/// for every kind.
+fn kind_named(name: &str) -> Result<Option<Kind>, String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "all" | "" => Ok(None),
+        other => Kind::from_name(other).map(Some).ok_or_else(|| format!("apollo.kind has no kind “{other}”: {} or all", Kind::ALL.map(Kind::name).join(", "))),
+    }
 }
 
 /// Has the system tell of changes under `roots`, giving `heard` the paths
@@ -528,6 +592,7 @@ impl Apollo {
         let dims = if key.is_some() { model.dims().unwrap_or(0) } else { 0 };
         Self {
             desktop: Desktop::load(),
+            control: Control::new(commands()),
             settings: Settings { folders: vec![], ..Settings::default() },
             settings_file: None,
             settings_stamp: None,
@@ -900,6 +965,7 @@ impl Apollo {
         let earlier: Vec<Turn> = self.talk.iter().map(|s| Turn::new(s.role, s.text.clone())).collect();
         self.talk.push(Said { role: Role::User, text: question.clone(), recalled: vec![], listed: vec![] });
         self.talk.push(Said { role: Role::Assistant, text: String::new(), recalled: vec![], listed: vec![] });
+        self.control.emit("asked", json!({ "question": question }));
         self.draft.clear();
         self.said += 1;
         self.answering = true;
@@ -966,6 +1032,7 @@ impl Apollo {
         match opened {
             Ok(store) => {
                 self.store = Some(store);
+                self.control.emit("unlocked", json!({}));
                 self.show();
             }
             Err(e) if e.starts_with(neo_apollo_core::store::OTHER_MODEL) => self.stale = Some(e),
@@ -974,7 +1041,9 @@ impl Apollo {
     }
 
     fn lock(&mut self) {
-        self.store = None;
+        if self.store.take().is_some() {
+            self.control.emit("locked", json!({}));
+        }
         (self.shown, self.cloud, self.graph, self.stats, self.asked) = (Shown::default(), Rc::default(), Rc::default(), Stats::default(), None);
         self.trail.clear();
         (self.history, self.at) = (vec![vec![]], 0);
@@ -1315,6 +1384,9 @@ impl App for Apollo {
     }
 
     fn start(&mut self, proxy: Proxy<Msg>) {
+        // Tests do not take the socket of an Apollo that may be running.
+        let to_app = proxy.clone();
+        self.control.start_with(Arc::new(move |m| to_app.send(m)), !cfg!(test));
         // Tests do their work in place, where what comes of it can be looked at.
         if !cfg!(test) {
             self.proxy = Some(proxy);
@@ -1348,6 +1420,10 @@ impl App for Apollo {
                 }
             });
         }
+    }
+
+    fn on_key(&self, k: &KeyEvent) -> Option<Msg> {
+        self.control.on_key(k, None)
     }
 
     fn subscriptions(&self) -> Vec<Subscription<Msg>> {
@@ -1422,6 +1498,11 @@ impl Apollo {
             }
             Msg::Poll => {
                 self.desktop.poll();
+                self.control.poll();
+                // A key or a hook that named a command there is none of.
+                if let Some(failure) = self.control.take_failure() {
+                    self.trouble = Some(failure);
+                }
                 self.follow_settings();
             }
             Msg::Agents(m) => {
@@ -1495,12 +1576,14 @@ impl Apollo {
                 self.said += 1;
                 // One that came in the meantime is asked when this is dealt with.
                 let waits = self.waiting_question.is_some();
+                let question = self.talk.len().checked_sub(2).and_then(|i| self.talk.get(i)).map(|s| s.text.clone()).unwrap_or_default();
                 let Some(last) = self.talk.last_mut() else { return };
                 match answer {
                     Ok(a) => {
                         // Pictures of the photos and videos it drew on, to show beneath it.
                         let files = if self.store.is_some() { assistant::sources(&a.listed, &a.recalled).into_iter().filter(|m| matches!(m.kind, Kind::Photo | Kind::Video)).filter_map(|m| m.source.clone()).take(TILES).collect() } else { vec![] };
                         (last.text, last.recalled, last.listed) = (a.text, a.recalled, a.listed);
+                        self.control.emit("answered", json!({ "question": question, "answer": last.text }));
                         self.picture(files);
                     }
                     Err(e) => {
@@ -1549,6 +1632,11 @@ impl Apollo {
             Msg::Lock => self.lock(),
             Msg::Query(text) => self.query = text,
             Msg::Search => self.search(),
+            Msg::SearchFor(text) => {
+                self.page = Page::Memory;
+                self.query = text;
+                self.search();
+            }
             Msg::Asked(question, vector) => {
                 self.searching = false;
                 match vector {
@@ -1713,6 +1801,7 @@ impl Apollo {
                 if let Some(why) = p.trouble.take_if(|t| t.starts_with(neo_apollo_core::store::OTHER_MODEL)) {
                     self.stale = Some(why);
                 }
+                self.control.emit("read-done", json!({ "read": p.read, "listed": p.listed, "failed": p.failed, "forgotten": p.forgotten }));
                 self.progress = p;
                 self.show();
                 // Whatever changed while that was going on.
@@ -1777,6 +1866,7 @@ impl Apollo {
             Msg::AddFolder => {
                 if let Some(dir) = rfd::FileDialog::new().set_title("Add a Folder for Apollo to Read").pick_folder() {
                     if !self.settings.folders.iter().any(|f| f.path == dir) {
+                        self.control.emit("folder-added", json!({ "path": dir.display().to_string() }));
                         self.settings.folders.push(Folder { path: dir, on: true });
                         self.save_settings();
                         self.watch();
@@ -3433,5 +3523,35 @@ mod tests {
         say(&mut a, AgentMsg::Delete);
         assert!(Workflow::saved_in(&scratch.0.join("workflows")).is_empty() && a.agents.kept.is_empty());
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("neo-apollo-app-agents-spare-{}", std::process::id())));
+    }
+
+    #[test]
+    fn every_command_that_takes_nothing_resolves() {
+        let c = commands();
+        for info in c.commands().filter(|i| i.args.is_empty()) {
+            assert!(c.resolve(&neo_desktop::control::Invocation::new(&info.name)).is_ok(), "{} did not resolve", info.name);
+        }
+    }
+
+    #[test]
+    fn commands_take_their_arguments() {
+        use neo_desktop::control::Invocation;
+        let c = commands();
+        let run = |name: &str, args: Vec<serde_json::Value>| c.resolve(&Invocation { name: name.into(), args });
+        assert!(matches!(run("apollo.ask", vec![json!("where is my passport?")]), Ok(Msg::Ask(q)) if q == "where is my passport?"));
+        assert!(matches!(run("apollo.page", vec![json!("Memory")]), Ok(Msg::Page(Page::Memory))));
+        assert!(run("apollo.page", vec![json!("kitchen")]).unwrap_err().contains("no page"));
+        assert!(matches!(run("apollo.kind", vec![json!("photo")]), Ok(Msg::Kind(Some(Kind::Photo)))));
+        assert!(matches!(run("apollo.kind", vec![json!("all")]), Ok(Msg::Kind(None))));
+        assert!(matches!(run("apollo.stay-unlocked", vec![json!(15)]), Ok(Msg::StayUnlocked(15))));
+        assert!(matches!(run("apollo.background", vec![json!("off")]), Ok(Msg::Background(false))));
+        assert!(run("apollo.ask", vec![]).unwrap_err().contains("needs text"));
+    }
+
+    #[test]
+    fn a_search_from_outside_goes_to_the_memory_page() {
+        let (mut a, _scratch) = app("search-for");
+        a.update(Msg::SearchFor("dog".into()));
+        assert_eq!((a.page, a.query.as_str()), (Page::Memory, "dog"));
     }
 }

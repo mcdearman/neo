@@ -15,11 +15,15 @@ mod expr;
 use neo::prelude::*;
 use neo::{Key, KeyEvent, Size};
 use neo_desktop::Desktop;
+use neo_desktop::control::{Commands, Control};
+use serde_json::json;
 
 const HISTORY_LIMIT: usize = 50;
 
 struct Calculator {
     desktop: Desktop,
+    /// Its commands, and the keys, rules and hooks of the settings files.
+    control: Control<Msg>,
     input: String,
     ans: f64,
     history: Vec<(String, f64)>,
@@ -42,9 +46,24 @@ enum Msg {
     Desktop(neo_desktop::DesktopMsg),
 }
 
+/// What NeoCal can be asked to do by name: from a key in its settings
+/// file, a hook, or `neo run calculator.…`.
+fn commands() -> Commands<Msg> {
+    Commands::new("neo-calculator", "calculator")
+        .with("input", "TEXT", "Puts TEXT in the input, in place of what is there.", |a| Ok(Msg::Input(a.text(0)?)))
+        .add("equals", "Works out the input and keeps it in the history.", || Msg::Equals)
+        .add("clear", "Empties the input.", || Msg::Clear)
+        .add("backspace", "Takes the last character off the input.", || Msg::Backspace)
+        .with("recall", "N", "Puts the Nth expression of the history (1 is the latest) back in the input.", |a| Ok(Msg::Recall((a.number(0)? as usize).saturating_sub(1))))
+        .add("history.clear", "Empties the history.", || Msg::ClearHistory)
+        .with("scientific", "true|false", "Shows or hides the scientific keys.", |a| Ok(Msg::Scientific(a.flag(0)?)))
+        .event("result", "expression, value", "An expression was worked out and kept in the history.")
+        .desktop(Msg::Desktop)
+}
+
 impl Calculator {
     fn new() -> Self {
-        Self { desktop: Desktop::load(), input: String::new(), ans: 0.0, history: vec![], scientific: false, error: None }
+        Self { desktop: Desktop::load(), control: Control::new(commands()), input: String::new(), ans: 0.0, history: vec![], scientific: false, error: None }
     }
 
     fn preview(&self) -> Option<Result<f64, String>> {
@@ -57,6 +76,7 @@ impl Calculator {
     fn equals(&mut self) {
         match expr::eval(&self.input, self.ans) {
             Ok(v) => {
+                self.control.emit("result", json!({ "expression": self.input.trim(), "value": v }));
                 self.history.insert(0, (self.input.trim().to_string(), v));
                 self.history.truncate(HISTORY_LIMIT);
                 self.ans = v;
@@ -92,7 +112,14 @@ impl App for Calculator {
         vec![Desktop::subscription(Msg::Poll)]
     }
 
+    fn start(&mut self, proxy: Proxy<Msg>) {
+        self.control.start(proxy);
+    }
+
     fn on_key(&self, k: &KeyEvent) -> Option<Msg> {
+        if let Some(m) = self.control.on_key(k, None) {
+            return Some(m);
+        }
         match &k.key {
             Key::Enter => Some(Msg::Equals),
             Key::Escape => Some(Msg::Clear),
@@ -138,6 +165,7 @@ impl App for Calculator {
             }
             Msg::Poll => {
                 self.desktop.poll();
+                self.control.poll();
             }
         }
     }
