@@ -131,6 +131,10 @@ impl<M: 'static> Widget<M> for NumberField<M> {
         true
     }
 
+    fn takes_text(&self) -> bool {
+        true
+    }
+
     fn layout(&mut self, cx: &mut Cx, limits: Limits) -> Size {
         let style = cx.theme().text(TextRole::Body).style();
         let typing = cx.state::<NumberState>().typing.as_ref().map(|(t, _)| t.clone());

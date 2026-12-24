@@ -5,7 +5,7 @@ use armature::controls::{ScrollLogic, ScrollState, ScrollStep};
 use crate::ThemeCx;
 use crate::anim::Anim;
 use crate::core::{Cx, DrawCx, Element, EventCx, Length, Limits, Widget};
-use crate::event::{Event, Status};
+use crate::event::{Event, PointerButton, Status};
 
 /// What the painting keeps between frames; the offset and drag live in
 /// the framework's [`ScrollState`].
@@ -128,6 +128,8 @@ impl<M: 'static> Widget<M> for Scrollable<M> {
         let b = cx.bounds();
         let theme = *cx.theme();
         let now = cx.now();
+        // A finger's fling carries on between frames.
+        self.logic.fling(cx, b.h);
         cx.scene.push_clip(b);
         self.child[0].draw(cx);
         cx.scene.pop_clip();
@@ -166,6 +168,10 @@ impl<M: 'static> Widget<M> for Scrollable<M> {
             ScrollStep::Done(status) => status,
             ScrollStep::Pass => self.child[0].event(cx, event),
             ScrollStep::PassAway => self.child[0].event(cx, &Event::PointerMoved { pos: Point::new(f32::MIN, f32::MIN) }),
+            ScrollStep::Abandon => {
+                self.child[0].event(cx, &Event::PointerReleased { pos: Point::new(f32::MIN, f32::MIN), button: PointerButton::Primary });
+                Status::Captured
+            }
         }
     }
 }

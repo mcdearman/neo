@@ -299,6 +299,10 @@ impl<M: Clone + 'static> Widget<M> for Prompt<M> {
         true
     }
 
+    fn takes_text(&self) -> bool {
+        true
+    }
+
     fn layout(&mut self, cx: &mut Cx, limits: Limits) -> Size {
         let style = cx.theme().text(TextRole::Body).style();
         let width = limits.constrain(Length::Fill, Length::Shrink).max.w;

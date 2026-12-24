@@ -16,6 +16,7 @@ mod scrollable;
 mod segmented;
 mod slider;
 mod divider;
+mod drawer;
 pub mod style;
 mod text;
 mod text_editor;
@@ -31,6 +32,7 @@ pub use armature::document::{Action, BlockSelection, ClipboardNeed, Document, Ex
 pub use highlight::{Kind as SyntaxKind, Language};
 pub use data::{gauge, progress_bar, sparkline, Gauge, ProgressBar, Sparkline};
 pub use dock::{dock, Dock, DockView, Side, TabStyle};
+pub use drawer::{drawer, Drawer};
 pub use drop::{drop_area, DropArea};
 pub use tree::{tree, Place, Tree, TreeEdit, TreeNode};
 pub use transcript::{conversation, conversation_linked, prompt, transcript, Asking, Entry, Prompt, Said, Speaker, ToolRow, ToolState};
@@ -72,7 +74,7 @@ macro_rules! into_element_generic {
 }
 
 into_element!(Text, Icon, Divider, ProgressBar, Gauge, Sparkline);
-into_element_generic!(PopupMenu, Button, Container, DockView, Scrollable, Segmented, Slider, TextEditor, TextInput, Toggle, Checkbox);
+into_element_generic!(PopupMenu, Button, Drawer, Container, DockView, Scrollable, Segmented, Slider, TextEditor, TextInput, Toggle, Checkbox);
 
 impl<Id: Clone + PartialEq + 'static, M: Clone + 'static> From<Tree<Id, M>> for Element<M> {
     fn from(w: Tree<Id, M>) -> Self {
